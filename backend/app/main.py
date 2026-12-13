@@ -76,7 +76,13 @@ def get_user_profile(user_id: str):
 
 @app.post("/api/jobs/from-url")
 async def create_job_from_url(req: UrlJobRequest):
-    params = {**req.parameters, "source_url": req.url.strip()}
+    is_download_only = req.module in ("youtube_download", "youtube", "yt_downloader")
+    db_module = "studio_stems" if is_download_only else req.module
+    params = {
+        **req.parameters,
+        "source_url": req.url.strip(),
+        "download_only": is_download_only,
+    }
     try:
         inserted = (
             supabase.table("audio_jobs")
@@ -84,7 +90,7 @@ async def create_job_from_url(req: UrlJobRequest):
                 "user_id": req.user_id,
                 "title": "Descargando de YouTube...",
                 "original_path": "youtube_pending",
-                "module": req.module,
+                "module": db_module,
                 "status": "queued",
                 "parameters": params,
             })
