@@ -1,51 +1,210 @@
-import { useEffect, useRef, useState } from 'react'
-import JSZip from 'jszip'
+import { useEffect, useRef, useState } from "react"
+import JSZip from "jszip"
 import {
   Play, Pause, Download, Loader2, Volume2, VolumeX,
   Repeat, RotateCcw, SkipBack, SkipForward, Music,
   Disc3, Bell, Keyboard, Archive, Mic, SlidersHorizontal,
   Activity, Guitar, FileAudio, Subtitles, AlignLeft,
-} from 'lucide-react'
-import type { AudioJob } from '../types/audio'
-import { exportCustomMixWav } from '../utils/audioExport'
+} from "lucide-react"
+import type { AudioJob } from "../types/audio"
+import { exportCustomMixWav } from "../utils/audioExport"
+
+const peaksCache = new Map<string, number[]>()
+let sharedAudioCtx: AudioContext | null = null
+
+function getDecodeAudioContext(): AudioContext {
+  if (!sharedAudioCtx) {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    sharedAudioCtx = new AudioCtx()
+  }
+  return sharedAudioCtx
+}
+
+async function extractPeaks(url: string, samples = 220): Promise<number[]> {
+  const cached = peaksCache.get(url)
+  if (cached) return cached
+
+  const res = await fetch(url)
+  const buf = await res.arrayBuffer()
+  const ctx = getDecodeAudioContext()
+  const audioBuffer = await ctx.decodeAudioData(buf.slice(0))
+  const channel = audioBuffer.getChannelData(0)
+  const blockSize = Math.max(1, Math.floor(channel.length / samples))
+  const peaks: number[] = []
+  let maxPeak = 0
+
+  for (let i = 0; i < samples; i++) {
+    const start = i * blockSize
+    let peak = 0
+    const step = Math.max(1, Math.floor(blockSize / 64))
+    for (let j = 0; j < blockSize && start + j < channel.length; j += step) {
+      const val = Math.abs(channel[start + j])
+      if (val > peak) peak = val
+    }
+    peaks.push(peak)
+    if (peak > maxPeak) maxPeak = peak
+  }
+
+  const normalized = maxPeak > 0 ? peaks.map((v) => v / maxPeak) : peaks
+  peaksCache.set(url, normalized)
+  return normalized
+}
+
+function StemWaveform({
+  url,
+  hex,
+  progress,
+  duration,
+  silenced,
+  onSeek,
+}: {
+  url: string
+  hex: string
+  progress: number
+  duration: number
+  silenced: boolean
+  onSeek: (time: number) => void
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [peaks, setPeaks] = useState<number[] | null>(() => peaksCache.get(url) || null)
+  const [width, setWidth] = useState(400)
+
+  useEffect(() => {
+    let cancelled = false
+    if (peaksCache.has(url)) {
+      setPeaks(peaksCache.get(url) || null)
+      return
+    }
+    extractPeaks(url, 220)
+      .then((data) => {
+        if (!cancelled) setPeaks(data)
+      })
+      .catch(() => {
+        if (!cancelled) {
+          // Fallback fino si el navegador no logra decodificar
+          const fallback = Array.from({ length: 180 }, (_, i) =>
+            0.12 + 0.55 * Math.abs(Math.sin(i * 0.27) * Math.cos(i * 0.11))
+          )
+          setPeaks(fallback)
+        }
+      })
+    return () => { cancelled = true }
+  }, [url])
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const update = () => setWidth(Math.max(120, Math.floor(el.clientWidth)))
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const height = 44
+    const dpr = window.devicePixelRatio || 1
+    canvas.width = width * dpr
+    canvas.height = height * dpr
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+
+    ctx.scale(dpr, dpr)
+    ctx.clearRect(0, 0, width, height)
+
+    const midY = height / 2
+    // Linea central sutil
+    ctx.strokeStyle = "rgba(255,255,255,0.08)"
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(0, midY)
+    ctx.lineTo(width, midY)
+    ctx.stroke()
+
+    const data = peaks || Array.from({ length: 160 }, (_, i) => 0.08 + 0.12 * Math.abs(Math.sin(i * 0.25)))
+    const count = data.length
+    const step = width / count
+    const barW = Math.max(1, step - 1)
+    const playX = Math.max(0, Math.min(width, progress * width))
+
+    for (let i = 0; i < count; i++) {
+      const amp = Math.max(0.04, data[i])
+      const barH = amp * (height - 6)
+      const x = i * step
+      const y = midY - barH / 2
+      const isPlayed = x <= playX
+
+      ctx.fillStyle = hex
+      ctx.globalAlpha = silenced ? 0.2 : !peaks ? 0.25 : isPlayed ? 0.95 : 0.42
+      ctx.fillRect(x, y, barW, barH)
+    }
+
+    // Playhead vertical fino
+    if (progress > 0 && progress < 1) {
+      ctx.globalAlpha = 0.95
+      ctx.fillStyle = "#EDE9FE"
+      ctx.fillRect(playX - 0.75, 0, 1.5, height)
+    }
+    ctx.globalAlpha = 1
+  }, [peaks, width, progress, hex, silenced])
+
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!duration || !containerRef.current) return
+    const rect = containerRef.current.getBoundingClientRect()
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    onSeek(ratio * duration)
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      onClick={handleClick}
+      title="Clic para saltar a este punto"
+      className="flex-1 min-w-0 h-11 cursor-pointer flex items-center"
+    >
+      <canvas ref={canvasRef} className="w-full h-11 block" />
+    </div>
+  )
+}
 
 function transposeKey(key: string | undefined, semitones: number): string | null {
   if (!key || !semitones) return null
-  const [root, mode] = key.split(' ')
-  const cleanNotes = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+  const [root, mode] = key.split(" ")
+  const cleanNotes = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
   const idx = cleanNotes.indexOf(root)
   if (idx === -1) return null
-  return `${cleanNotes[(idx + semitones + 12) % 12]}${mode ? ` ${mode}` : ''}`
+  return `${cleanNotes[(idx + semitones + 12) % 12]}${mode ? ` ${mode}` : ""}`
 }
 
 function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '0:00'
+  if (!Number.isFinite(sec) || sec < 0) return "0:00"
   const m = Math.floor(sec / 60)
   const s = Math.floor(sec % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
+  return `${m}:${s.toString().padStart(2, "0")}`
 }
 
 function stemTheme(stem: string) {
   const s = stem.toLowerCase()
-  if (s.includes('vocal') || s.includes('armonia') || s.includes('voz')) {
-    return { bar: 'bg-violet-400', tint: 'from-violet-500/12 via-violet-500/[0.03] to-transparent', border: 'border-violet-400/25', label: 'text-violet-300' }
+  if (s.includes("vocal") || s.includes("armonia") || s.includes("voz")) {
+    return { hex: "#A78BFA", bar: "bg-violet-400", tint: "from-violet-500/12 via-violet-500/[0.03] to-transparent", border: "border-violet-400/25", label: "text-violet-300" }
   }
-  if (s.includes('drum') || s.includes('kick') || s.includes('snare') || s.includes('hihat') || s.includes('cymbal') || s.includes('tom')) {
-    return { bar: 'bg-cyan-400', tint: 'from-cyan-500/12 via-cyan-500/[0.03] to-transparent', border: 'border-cyan-400/25', label: 'text-cyan-300' }
+  if (s.includes("drum") || s.includes("kick") || s.includes("snare") || s.includes("hihat") || s.includes("cymbal") || s.includes("tom")) {
+    return { hex: "#22D3EE", bar: "bg-cyan-400", tint: "from-cyan-500/12 via-cyan-500/[0.03] to-transparent", border: "border-cyan-400/25", label: "text-cyan-300" }
   }
-  if (s.includes('bass')) {
-    return { bar: 'bg-sky-400', tint: 'from-sky-500/12 via-sky-500/[0.03] to-transparent', border: 'border-sky-400/25', label: 'text-sky-300' }
+  if (s.includes("bass")) {
+    return { hex: "#38BDF8", bar: "bg-sky-400", tint: "from-sky-500/12 via-sky-500/[0.03] to-transparent", border: "border-sky-400/25", label: "text-sky-300" }
   }
-  if (s.includes('guitar')) {
-    return { bar: 'bg-fuchsia-400', tint: 'from-fuchsia-500/12 via-fuchsia-500/[0.03] to-transparent', border: 'border-fuchsia-400/25', label: 'text-fuchsia-300' }
+  if (s.includes("guitar")) {
+    return { hex: "#E879F9", bar: "bg-fuchsia-400", tint: "from-fuchsia-500/12 via-fuchsia-500/[0.03] to-transparent", border: "border-fuchsia-400/25", label: "text-fuchsia-300" }
   }
-  if (s.includes('piano')) {
-    return { bar: 'bg-amber-400', tint: 'from-amber-500/12 via-amber-500/[0.03] to-transparent', border: 'border-amber-400/25', label: 'text-amber-300' }
+  if (s.includes("piano")) {
+    return { hex: "#FBBF24", bar: "bg-amber-400", tint: "from-amber-500/12 via-amber-500/[0.03] to-transparent", border: "border-amber-400/25", label: "text-amber-300" }
   }
-  return { bar: 'bg-indigo-400', tint: 'from-indigo-500/12 via-indigo-500/[0.03] to-transparent', border: 'border-indigo-400/25', label: 'text-indigo-300' }
+  return { hex: "#818CF8", bar: "bg-indigo-400", tint: "from-indigo-500/12 via-indigo-500/[0.03] to-transparent", border: "border-indigo-400/25", label: "text-indigo-300" }
 }
-
-const WAVE_BARS = [32, 65, 48, 86, 54, 92, 40, 74, 62, 88, 35, 70, 95, 58, 44, 80, 50, 76, 38, 66, 90, 52, 60, 42]
 
 export function Mixer({ job }: { job: AudioJob }) {
   const [isPlaying, setIsPlaying] = useState(false)
@@ -69,12 +228,12 @@ export function Mixer({ job }: { job: AudioJob }) {
   const metroCtxRef = useRef<AudioContext | null>(null)
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
-  const stems = allEntries.filter(([name]) => !name.includes('midi') && !name.includes('srt'))
+  const stems = allEntries.filter(([name]) => !name.includes("midi") && !name.includes("srt"))
   const midiUrl = job.signed_urls?.archivo_midi
   const srtUrl = job.signed_urls?.subtitulos_srt
 
   const hasDryWet = Boolean(job.signed_urls?.original_dry && (job.signed_urls?.clean_wet || job.signed_urls?.demo_vocal_pro))
-  const wetKey = job.signed_urls?.clean_wet ? 'clean_wet' : 'demo_vocal_pro'
+  const wetKey = job.signed_urls?.clean_wet ? "clean_wet" : "demo_vocal_pro"
   const hasVocalGuide = Boolean(job.signed_urls?.vocals && job.signed_urls?.no_vocals)
 
   const analysis = job.parameters?.analysis as { lufs?: number; true_peak?: number; warnings?: string[] } | undefined
@@ -127,7 +286,7 @@ export function Mixer({ job }: { job: AudioJob }) {
       } else if (master.ended) {
         setIsPlaying(false)
       }
-    }, 80)
+    }, 60)
 
     return () => clearInterval(timer)
   }, [isPlaying, loopActive, loopA, loopB])
@@ -141,13 +300,13 @@ export function Mixer({ job }: { job: AudioJob }) {
 
     if (!metroCtxRef.current) metroCtxRef.current = new AudioContext()
     const ctx = metroCtxRef.current
-    if (ctx.state === 'suspended') ctx.resume()
+    if (ctx.state === "suspended") ctx.resume()
 
     let beat = 0
     const playClick = () => {
       const osc = ctx.createOscillator()
       const gain = ctx.createGain()
-      osc.type = 'triangle'
+      osc.type = "triangle"
       osc.frequency.value = beat % 4 === 0 ? 1200 : 850
       gain.gain.setValueAtTime(0.18, ctx.currentTime)
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.05)
@@ -189,23 +348,23 @@ export function Mixer({ job }: { job: AudioJob }) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (tag === "INPUT" || tag === "TEXTAREA") return
 
-      if (e.code === 'Space') {
+      if (e.code === "Space") {
         e.preventDefault()
         togglePlayAll()
-      } else if (e.code === 'ArrowLeft') {
+      } else if (e.code === "ArrowLeft") {
         e.preventDefault()
         seekAll(currentTime - 5)
-      } else if (e.code === 'ArrowRight') {
+      } else if (e.code === "ArrowRight") {
         e.preventDefault()
         seekAll(currentTime + 5)
-      } else if (e.code === 'KeyL' && loopA !== null && loopB !== null) {
+      } else if (e.code === "KeyL" && loopA !== null && loopB !== null) {
         setLoopActive((prev) => !prev)
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
   })
 
   const handleDryWetChange = (val: number) => {
@@ -226,19 +385,19 @@ export function Mixer({ job }: { job: AudioJob }) {
     setExporting(true)
     try {
       await exportCustomMixWav(stems, volumes, muted, soloed, job.title)
-    } catch (err: any) {
-      alert(err.message || 'No se pudo exportar la mezcla.')
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "No se pudo exportar la mezcla.")
     } finally {
       setExporting(false)
     }
   }
 
   const buildDawPrefix = () => {
-    const base = job.title.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_')
-    const bpmTag = job.detected_bpm ? `_${Math.round(job.detected_bpm)}BPM` : ''
+    const base = job.title.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_")
+    const bpmTag = job.detected_bpm ? `_${Math.round(job.detected_bpm)}BPM` : ""
     const keyTag = job.detected_key
-      ? `_${job.detected_key.replace(' Major', 'Maj').replace(' minor', 'm').replace(/\s+/g, '')}`
-      : ''
+      ? `_${job.detected_key.replace(" Major", "Maj").replace(" minor", "m").replace(/\s+/g, "")}`
+      : ""
     return `${base}${bpmTag}${keyTag}`
   }
 
@@ -253,9 +412,9 @@ export function Mixer({ job }: { job: AudioJob }) {
         const blob = await res.blob()
         zip.file(`${prefix}_${name}.flac`, blob)
       }
-      const content = await zip.generateAsync({ type: 'blob' })
+      const content = await zip.generateAsync({ type: "blob" })
       const url = URL.createObjectURL(content)
-      const a = document.createElement('a')
+      const a = document.createElement("a")
       a.href = url
       a.download = `${prefix}_Auralis_Stems.zip`
       document.body.appendChild(a)
@@ -263,7 +422,7 @@ export function Mixer({ job }: { job: AudioJob }) {
       a.remove()
       URL.revokeObjectURL(url)
     } catch {
-      alert('No se pudo generar el archivo ZIP.')
+      alert("No se pudo generar el archivo ZIP.")
     } finally {
       setZipping(false)
     }
@@ -271,7 +430,8 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   const semitones = Number(job.parameters?.semitones || 0)
   const newKey = transposeKey(job.detected_key, semitones)
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
+  const progressRatio = duration > 0 ? Math.min(1, currentTime / duration) : 0
+  const progressPct = progressRatio * 100
   const dawPrefix = buildDawPrefix()
   const anySolo = Object.values(soloed).some(Boolean)
 
@@ -285,14 +445,14 @@ export function Mixer({ job }: { job: AudioJob }) {
             <h2 className="font-semibold text-base text-white truncate">{job.title}</h2>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-medium uppercase tracking-wide border ${
-                job.status === 'completed'
-                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                  : job.status === 'failed'
-                    ? 'bg-red-500/15 text-red-300 border-red-500/30'
-                    : 'bg-violet-500/15 text-violet-300 border-violet-500/30'
+                job.status === "completed"
+                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                  : job.status === "failed"
+                    ? "bg-red-500/15 text-red-300 border-red-500/30"
+                    : "bg-violet-500/15 text-violet-300 border-violet-500/30"
               }`}
             >
-              {job.status === 'completed' ? 'Separación Completa' : job.status}
+              {job.status === "completed" ? "Separación Completa" : job.status}
             </span>
           </div>
 
@@ -314,7 +474,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           </div>
         </div>
 
-        {job.status === 'completed' && (
+        {job.status === "completed" && (
           <div className="flex items-center gap-2 flex-wrap">
             {midiUrl && (
               <a href={midiUrl} download={`${dawPrefix}.mid`} target="_blank" rel="noreferrer" className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 rounded-xl text-xs font-medium flex items-center gap-1.5 transition">
@@ -329,20 +489,20 @@ export function Mixer({ job }: { job: AudioJob }) {
             {stems.length > 0 && (
               <button onClick={handleBounceExport} disabled={exporting} className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 disabled:opacity-50 text-zinc-100 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer">
                 {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Disc3 className="w-3.5 h-3.5 text-emerald-400" />}
-                {exporting ? 'Renderizando...' : 'Mezcla WAV'}
+                {exporting ? "Renderizando..." : "Mezcla WAV"}
               </button>
             )}
           </div>
         )}
       </div>
 
-      {job.status === 'completed' && vocalRange && (
+      {job.status === "completed" && vocalRange && (
         <div className="bg-amber-500/10 border border-amber-500/25 rounded-xl p-3 text-xs text-amber-200">
           <strong>Tesitura detectada ({vocalRange.min_note} – {vocalRange.max_note}):</strong> {vocalRange.suggestion}
         </div>
       )}
 
-      {job.status === 'completed' && analysis && (
+      {job.status === "completed" && analysis && (
         <div className="glass-card rounded-xl p-3.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-1.5 font-medium text-zinc-200">
@@ -365,7 +525,7 @@ export function Mixer({ job }: { job: AudioJob }) {
         </div>
       )}
 
-      {job.status === 'completed' && lyrics.length > 0 && (
+      {job.status === "completed" && lyrics.length > 0 && (
         <div className="glass-card rounded-xl p-3.5 space-y-2">
           <div className="flex items-center gap-1.5 text-xs font-medium text-cyan-300">
             <AlignLeft className="w-3.5 h-3.5" /> Letra Sincronizada (clic para saltar)
@@ -378,7 +538,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                   key={`${line.start}-${idx}`}
                   onClick={() => seekAll(line.start)}
                   className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition cursor-pointer flex items-baseline gap-2 ${
-                    active ? 'bg-violet-500/25 text-white font-semibold' : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                    active ? "bg-violet-500/25 text-white font-semibold" : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
                   }`}
                 >
                   <span className="font-mono text-[10px] text-zinc-500 shrink-0">{formatTime(line.start)}</span>
@@ -390,7 +550,7 @@ export function Mixer({ job }: { job: AudioJob }) {
         </div>
       )}
 
-      {job.status === 'completed' && chords.length > 0 && (
+      {job.status === "completed" && chords.length > 0 && (
         <div className="glass-card rounded-xl p-3 space-y-2">
           <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
             <Guitar className="w-3.5 h-3.5 text-violet-400" /> Progresión de Acordes
@@ -404,7 +564,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                   key={`${c.time}-${idx}`}
                   onClick={() => seekAll(c.time)}
                   className={`px-2.5 py-1 rounded-lg border text-xs font-mono shrink-0 cursor-pointer transition ${
-                    isCurrent ? 'border-violet-400 bg-violet-500/25 text-white' : 'border-white/10 bg-black/40 text-zinc-400 hover:text-white'
+                    isCurrent ? "border-violet-400 bg-violet-500/25 text-white" : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
                   }`}
                 >
                   <span className="font-semibold">{c.chord}</span>
@@ -416,20 +576,20 @@ export function Mixer({ job }: { job: AudioJob }) {
         </div>
       )}
 
-      {(job.status === 'queued' || job.status === 'processing') && (
+      {(job.status === "queued" || job.status === "processing") && (
         <div className="flex items-center gap-3 text-xs text-violet-200 bg-violet-500/10 p-4 rounded-xl border border-violet-400/25">
           <Loader2 className="w-4 h-4 animate-spin text-violet-300 shrink-0" />
           Procesando audio en GPU T4 de Modal... esta consola se actualizará automáticamente al terminar.
         </div>
       )}
 
-      {job.status === 'failed' && (
+      {job.status === "failed" && (
         <p className="text-xs text-red-300 bg-red-950/40 p-4 rounded-xl border border-red-500/30">
-          Error en el procesamiento: {job.error_message || 'Error desconocido'}
+          Error en el procesamiento: {job.error_message || "Error desconocido"}
         </p>
       )}
 
-      {job.status === 'completed' && stems.length > 0 && (
+      {job.status === "completed" && stems.length > 0 && (
         <div className="space-y-4">
           {hasVocalGuide && (
             <div className="flex flex-wrap items-center justify-between gap-2 bg-violet-500/10 border border-violet-400/25 p-3 rounded-xl">
@@ -486,7 +646,7 @@ export function Mixer({ job }: { job: AudioJob }) {
             </div>
           </div>
 
-          {/* Canales Multipista con Descarga Individual */}
+          {/* Canales Multipista con Onda Real en Canvas + Descarga Individual */}
           <div className="space-y-2.5">
             {stems.map(([stem, url], index) => {
               const isMuted = Boolean(muted[stem])
@@ -494,13 +654,13 @@ export function Mixer({ job }: { job: AudioJob }) {
               const silenced = isMuted || (anySolo && !isSolo)
               const vol = volumes[stem] ?? 1
               const theme = stemTheme(stem)
-              const trackNum = String(index + 1).padStart(2, '0')
+              const trackNum = String(index + 1).padStart(2, "0")
 
               return (
                 <div
                   key={stem}
-                  className={`relative rounded-xl border ${theme.border} bg-gradient-to-r ${theme.tint} px-3.5 py-3 transition ${
-                    silenced ? 'opacity-45' : 'opacity-100'
+                  className={`relative rounded-xl border ${theme.border} bg-gradient-to-r ${theme.tint} px-3.5 py-2.5 transition overflow-hidden ${
+                    silenced ? "opacity-45" : "opacity-100"
                   }`}
                 >
                   <audio
@@ -516,13 +676,13 @@ export function Mixer({ job }: { job: AudioJob }) {
 
                   <div className="flex flex-wrap sm:flex-nowrap items-center gap-3">
                     {/* Identificador y Controles S / M / Descarga Individual */}
-                    <div className="flex items-center gap-2.5 min-w-[200px]">
+                    <div className="flex items-center gap-2.5 w-36 shrink-0">
                       <span className={`w-1 h-9 rounded-full shrink-0 ${theme.bar}`} />
-                      <div className="space-y-1.5">
+                      <div className="space-y-1.5 min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="text-[10px] font-mono text-zinc-500">{trackNum}</span>
-                          <span className={`text-xs font-semibold uppercase tracking-wide ${theme.label}`}>
-                            {stem.replace(/_/g, ' ')}
+                          <span className={`text-xs font-semibold uppercase tracking-wide truncate ${theme.label}`}>
+                            {stem.replace(/_/g, " ")}
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -531,8 +691,8 @@ export function Mixer({ job }: { job: AudioJob }) {
                             title="Solo"
                             className={`w-6 h-6 rounded-md text-[10px] font-bold flex items-center justify-center border cursor-pointer transition ${
                               isSolo
-                                ? 'border-violet-400 bg-violet-500/30 text-white shadow-[0_0_10px_rgba(139,92,246,0.6)]'
-                                : 'border-white/10 bg-black/40 text-zinc-400 hover:text-white'
+                                ? "border-violet-400 bg-violet-500/30 text-white shadow-[0_0_10px_rgba(139,92,246,0.6)]"
+                                : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
                             }`}
                           >
                             S
@@ -542,8 +702,8 @@ export function Mixer({ job }: { job: AudioJob }) {
                             title="Mutear"
                             className={`w-6 h-6 rounded-md text-[10px] font-bold flex items-center justify-center border cursor-pointer transition ${
                               isMuted
-                                ? 'border-red-500/70 bg-red-500/25 text-red-300'
-                                : 'border-white/10 bg-black/40 text-zinc-400 hover:text-white'
+                                ? "border-red-500/70 bg-red-500/25 text-red-300"
+                                : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
                             }`}
                           >
                             M
@@ -562,23 +722,18 @@ export function Mixer({ job }: { job: AudioJob }) {
                       </div>
                     </div>
 
-                    {/* Visualizador de Onda Estilizado */}
-                    <div className="hidden md:flex items-center gap-[3px] flex-1 h-9 px-2">
-                      {WAVE_BARS.map((h, i) => (
-                        <span
-                          key={i}
-                          className={`flex-1 rounded-full ${theme.bar} ${isPlaying && !silenced ? 'eq-bar' : ''}`}
-                          style={{
-                            height: `${Math.max(14, Math.round(h * (0.35 + vol * 0.65)))}%`,
-                            opacity: silenced ? 0.2 : 0.72,
-                            animationDelay: `${(i % 7) * 0.12}s`,
-                          }}
-                        />
-                      ))}
-                    </div>
+                    {/* Onda Real de Audio (Canvas Retina) */}
+                    <StemWaveform
+                      url={url}
+                      hex={theme.hex}
+                      progress={progressRatio}
+                      duration={duration}
+                      silenced={silenced}
+                      onSeek={seekAll}
+                    />
 
                     {/* Control de Volumen */}
-                    <div className="flex items-center gap-2 w-full sm:w-36 shrink-0">
+                    <div className="flex items-center gap-2 w-full sm:w-32 shrink-0">
                       {isMuted ? (
                         <VolumeX className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
                       ) : (
@@ -591,9 +746,9 @@ export function Mixer({ job }: { job: AudioJob }) {
                         step={0.05}
                         value={vol}
                         onChange={(e) => setVolumes((p) => ({ ...p, [stem]: Number(e.target.value) }))}
-                        className="flex-1 auralis-slider"
+                        className="flex-1 min-w-0 auralis-slider"
                       />
-                      <span className="text-[10px] font-mono text-zinc-400 w-7 text-right">
+                      <span className="text-[10px] font-mono text-zinc-400 w-8 text-right shrink-0">
                         {Math.round(vol * 100)}%
                       </span>
                     </div>
@@ -620,7 +775,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                 <button
                   onClick={() => setMetronomeOn(!metronomeOn)}
                   className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1 cursor-pointer transition ${
-                    metronomeOn ? 'border-amber-400/60 bg-amber-500/20 text-amber-200' : 'border-white/10 bg-black/40 text-zinc-400 hover:text-white'
+                    metronomeOn ? "border-amber-400/60 bg-amber-500/20 text-amber-200" : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
                   }`}
                 >
                   <Bell className="w-3.5 h-3.5" /> Click
@@ -630,13 +785,13 @@ export function Mixer({ job }: { job: AudioJob }) {
 
             {/* Loop A-B */}
             <div className="flex items-center gap-1.5 text-[11px]">
-              <button onClick={() => setLoopA(currentTime)} className={`px-2 py-1 rounded-lg border cursor-pointer transition ${loopA !== null ? 'border-violet-400/60 text-violet-200 bg-violet-500/15' : 'border-white/10 bg-black/40 text-zinc-400'}`}>
-                A {loopA !== null ? formatTime(loopA) : ''}
+              <button onClick={() => setLoopA(currentTime)} className={`px-2 py-1 rounded-lg border cursor-pointer transition ${loopA !== null ? "border-violet-400/60 text-violet-200 bg-violet-500/15" : "border-white/10 bg-black/40 text-zinc-400"}`}>
+                A {loopA !== null ? formatTime(loopA) : ""}
               </button>
-              <button onClick={() => setLoopB(currentTime)} className={`px-2 py-1 rounded-lg border cursor-pointer transition ${loopB !== null ? 'border-violet-400/60 text-violet-200 bg-violet-500/15' : 'border-white/10 bg-black/40 text-zinc-400'}`}>
-                B {loopB !== null ? formatTime(loopB) : ''}
+              <button onClick={() => setLoopB(currentTime)} className={`px-2 py-1 rounded-lg border cursor-pointer transition ${loopB !== null ? "border-violet-400/60 text-violet-200 bg-violet-500/15" : "border-white/10 bg-black/40 text-zinc-400"}`}>
+                B {loopB !== null ? formatTime(loopB) : ""}
               </button>
-              <button onClick={() => setLoopActive(!loopActive)} disabled={loopA === null || loopB === null} className={`p-1.5 rounded-lg border disabled:opacity-35 cursor-pointer transition ${loopActive ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-300' : 'border-white/10 bg-black/40 text-zinc-400'}`}>
+              <button onClick={() => setLoopActive(!loopActive)} disabled={loopA === null || loopB === null} className={`p-1.5 rounded-lg border disabled:opacity-35 cursor-pointer transition ${loopActive ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-300" : "border-white/10 bg-black/40 text-zinc-400"}`}>
                 <Repeat className="w-3.5 h-3.5" />
               </button>
               {(loopA !== null || loopB !== null) && (
@@ -654,7 +809,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                 className="px-4 py-2 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer transition glow-violet"
               >
                 {zipping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
-                {zipping ? 'Comprimiendo...' : 'Exportar Stems (ZIP)'}
+                {zipping ? "Comprimiendo..." : "Exportar Stems (ZIP)"}
               </button>
             )}
           </div>
@@ -664,7 +819,7 @@ export function Mixer({ job }: { job: AudioJob }) {
               <Keyboard className="w-3 h-3" />
               Atajos: Espacio (Play/Pausa) · ← / → (±5s) · L (Loop A-B)
             </span>
-            <span>Usa ↓ en cada pista para descargar por separado</span>
+            <span>Clic en cualquier onda para saltar · ↓ descarga individual</span>
           </div>
         </div>
       )}
