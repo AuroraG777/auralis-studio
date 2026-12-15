@@ -4,12 +4,13 @@ import {
   Play, Pause, Square, Download, Loader2, Volume2,
   Repeat, SkipBack, SkipForward, Music,
   Disc3, Bell, Keyboard, Archive, Mic, SlidersHorizontal,
-  Activity, Guitar, FileAudio, Subtitles, AlignLeft,
+  Activity, Guitar, FileAudio, Subtitles, AlignLeft, RotateCcw,
 } from "lucide-react"
 import type { AudioJob } from "../types/audio"
 import { exportCustomMixWav } from "../utils/audioExport"
 
 const peaksCache = new Map<string, number[]>()
+const bufferCache = new Map<string, AudioBuffer>()
 let sharedDecodeCtx: AudioContext | null = null
 
 function getDecodeAudioContext(): AudioContext {
@@ -17,17 +18,28 @@ function getDecodeAudioContext(): AudioContext {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
     sharedDecodeCtx = new AudioCtx()
   }
+  if (sharedDecodeCtx.state === "suspended") {
+    sharedDecodeCtx.resume().catch(() => {})
+  }
   return sharedDecodeCtx
+}
+
+async function decodeStemBuffer(url: string): Promise<AudioBuffer> {
+  const cached = bufferCache.get(url)
+  if (cached) return cached
+  const res = await fetch(url)
+  const buf = await res.arrayBuffer()
+  const ctx = getDecodeAudioContext()
+  const audioBuffer = await ctx.decodeAudioData(buf.slice(0))
+  bufferCache.set(url, audioBuffer)
+  return audioBuffer
 }
 
 async function extractPeaks(url: string, samples = 240): Promise<number[]> {
   const cached = peaksCache.get(url)
   if (cached) return cached
 
-  const res = await fetch(url)
-  const buf = await res.arrayBuffer()
-  const ctx = getDecodeAudioContext()
-  const audioBuffer = await ctx.decodeAudioData(buf.slice(0))
+  const audioBuffer = await decodeStemBuffer(url)
   const channel = audioBuffer.getChannelData(0)
   const blockSize = Math.max(1, Math.floor(channel.length / samples))
   const peaks: number[] = []
@@ -77,7 +89,8 @@ function transposeKey(key: string | undefined, semitones: number): string | null
   const cleanNotes = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
   const idx = cleanNotes.indexOf(root)
   if (idx === -1) return null
-  return `${cleanNotes[(idx + semitones + 12) % 12]}${mode ? ` ${mode}` : ""}`
+  const shiftedIdx = (((idx + semitones) % 12) + 12) % 12
+  return `${cleanNotes[shiftedIdx]}${mode ? ` ${mode}` : ""}`
 }
 
 function stemTheme(stem: string) {
@@ -100,7 +113,6 @@ function stemTheme(stem: string) {
   return { hex: "#818CF8", bar: "bg-indigo-400", tint: "from-indigo-500/12 via-indigo-500/[0.03] to-transparent", border: "border-indigo-400/25", label: "text-indigo-300" }
 }
 
-/* Perilla Rotatoria Interactiva (Paneo L<>R o Volumen Master) */
 function RotaryKnob({
   value,
   min,
@@ -194,7 +206,6 @@ function RotaryKnob({
   )
 }
 
-/* Fader Vertical de Precisión en dB */
 function VerticalFader({
   value,
   accentHex,
@@ -238,14 +249,12 @@ function VerticalFader({
           title="Volumen en dB · Doble clic para 0.0 dB"
           className="relative w-5 h-12 flex items-center justify-center cursor-ns-resize"
         >
-          {/* Riel */}
           <div className="w-[3px] h-full rounded-full bg-white/10 overflow-hidden relative">
             <div
               className="absolute bottom-0 left-0 right-0 rounded-full"
               style={{ height: `${pct * 100}%`, backgroundColor: accentHex, opacity: 0.85 }}
             />
           </div>
-          {/* Cap metálico del fader */}
           <div
             className="absolute left-1/2 -translate-x-1/2 w-4 h-2.5 rounded-[3px] bg-gradient-to-b from-zinc-200 to-zinc-400 border border-white/60 shadow-md flex items-center justify-center pointer-events-none"
             style={{ bottom: `calc(${pct * 100}% - 5px)`, boxShadow: `0 0 8px ${accentHex}66` }}
@@ -254,7 +263,6 @@ function VerticalFader({
           </div>
         </div>
 
-        {/* Marcas dB */}
         <div className="flex flex-col justify-between h-11 text-[8px] font-mono text-zinc-500 leading-none">
           <span>dB</span>
           <span>0</span>
@@ -269,7 +277,6 @@ function VerticalFader({
   )
 }
 
-/* Vúmetro Estéreo Vertical LED */
 function VerticalVuMeter({ level, accentHex }: { level: number; accentHex: string }) {
   const segments = 10
   const litL = Math.round(Math.min(1, level) * segments)
@@ -304,7 +311,6 @@ function VerticalVuMeter({ level, accentHex }: { level: number; accentHex: strin
   )
 }
 
-/* Vúmetro Estéreo Horizontal Master (Dock Inferior) */
 function MasterVuMeter({ level }: { level: number }) {
   const segments = 24
   const litL = Math.round(Math.min(1, level) * segments)
@@ -335,7 +341,6 @@ function MasterVuMeter({ level }: { level: number }) {
   )
 }
 
-/* Onda Real de Audio en Canvas Retina */
 function StemWaveform({
   url,
   hex,
@@ -448,8 +453,8 @@ function StemWaveform({
   )
 }
 
-interface TrackAudioGraph {
-  source: MediaElementAudioSourceNode
+interface ActiveBufferNode {
+  source: AudioBufferSourceNode
   gain: GainNode
   panner: StereoPannerNode
   analyser: AnalyserNode
@@ -459,6 +464,11 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(job.duration_seconds || 0)
+
+  // Tono y Velocidad en tiempo real (sin re-procesar el audio en la nube)
+  const [liveSemitones, setLiveSemitones] = useState<number>(Number(job.parameters?.semitones || 0))
+  const [liveTempo, setLiveTempo] = useState<number>(Number(job.parameters?.tempo_rate || 1.0))
+  const [preparingAudio, setPreparingAudio] = useState(false)
 
   const [volumes, setVolumes] = useState<Record<string, number>>({})
   const [pans, setPans] = useState<Record<string, number>>({})
@@ -477,12 +487,21 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [exporting, setExporting] = useState(false)
   const [zipping, setZipping] = useState(false)
 
-  const audioRefs = useRef<Record<string, HTMLAudioElement>>({})
-  const graphRef = useRef<Record<string, TrackAudioGraph>>({})
+  const buffersRef = useRef<Record<string, AudioBuffer>>({})
+  const activeSourcesRef = useRef<Record<string, ActiveBufferNode>>({})
   const playCtxRef = useRef<AudioContext | null>(null)
   const masterGainRef = useRef<GainNode | null>(null)
   const masterAnalyserRef = useRef<AnalyserNode | null>(null)
   const metroCtxRef = useRef<AudioContext | null>(null)
+
+  const anchorCtxTimeRef = useRef<number>(0)
+  const anchorSongTimeRef = useRef<number>(0)
+  const isPlayingRef = useRef<boolean>(false)
+  const liveTempoRef = useRef<number>(liveTempo)
+  const liveSemitonesRef = useRef<number>(liveSemitones)
+
+  useEffect(() => { liveTempoRef.current = liveTempo }, [liveTempo])
+  useEffect(() => { liveSemitonesRef.current = liveSemitones }, [liveSemitones])
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
   const stems = allEntries.filter(([name]) => !name.includes("midi") && !name.includes("srt"))
@@ -498,54 +517,112 @@ export function Mixer({ job }: { job: AudioJob }) {
   const lyrics = (job.parameters?.lyrics as { start: number; end: number; text: string }[] | undefined) || []
   const vocalRange = job.parameters?.vocal_range as { min_note: string; max_note: string; suggestion: string } | undefined
 
-  const ensureAudioGraph = () => {
-    try {
-      if (!playCtxRef.current) {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-        const ctx = new AudioCtx()
-        const mGain = ctx.createGain()
-        const mAnalyser = ctx.createAnalyser()
-        mAnalyser.fftSize = 256
-        mGain.connect(mAnalyser)
-        mAnalyser.connect(ctx.destination)
-        playCtxRef.current = ctx
-        masterGainRef.current = mGain
-        masterAnalyserRef.current = mAnalyser
-      }
-      const ctx = playCtxRef.current
-      const mGain = masterGainRef.current
-      if (!ctx || !mGain) return
+  const stopActiveSources = () => {
+    Object.values(activeSourcesRef.current).forEach((node) => {
+      try { node.source.stop() } catch { /* ya detenido */ }
+      try { node.source.disconnect() } catch { /* ignore */ }
+    })
+    activeSourcesRef.current = {}
+  }
 
-      if (ctx.state === "suspended") {
-        ctx.resume().catch(() => {})
-      }
+  const getCurrentSongPos = (): number => {
+    if (!isPlayingRef.current || !playCtxRef.current) return currentTime
+    const elapsedCtx = Math.max(0, playCtxRef.current.currentTime - anchorCtxTimeRef.current)
+    return anchorSongTimeRef.current + elapsedCtx * liveTempoRef.current
+  }
 
-      Object.entries(audioRefs.current).forEach(([stem, audioEl]) => {
-        if (!graphRef.current[stem]) {
-          const source = ctx.createMediaElementSource(audioEl)
-          const gain = ctx.createGain()
-          const panner = ctx.createStereoPanner()
-          const analyser = ctx.createAnalyser()
-          analyser.fftSize = 256
-          source.connect(gain)
-          gain.connect(panner)
-          panner.connect(analyser)
-          analyser.connect(mGain)
-          graphRef.current[stem] = { source, gain, panner, analyser }
-        }
-      })
-    } catch {
-      // Fallback silencioso a reproducción HTMLAudio estándar
+  const ensurePlayContext = (): AudioContext => {
+    if (!playCtxRef.current) {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      const ctx = new AudioCtx()
+      const mGain = ctx.createGain()
+      const mAnalyser = ctx.createAnalyser()
+      mAnalyser.fftSize = 256
+      mGain.connect(mAnalyser)
+      mAnalyser.connect(ctx.destination)
+      playCtxRef.current = ctx
+      masterGainRef.current = mGain
+      masterAnalyserRef.current = mAnalyser
+    }
+    if (playCtxRef.current.state === "suspended") {
+      playCtxRef.current.resume().catch(() => {})
+    }
+    return playCtxRef.current
+  }
+
+  const startSourcesFrom = async (songOffsetSec: number, shouldSetPlaying: boolean) => {
+    if (!stems.length) return
+    const ctx = ensurePlayContext()
+    const mGain = masterGainRef.current!
+    stopActiveSources()
+
+    setPreparingAudio(true)
+    const loaded: [string, AudioBuffer][] = []
+    for (const [stem, url] of stems) {
+      let buf = buffersRef.current[stem]
+      if (!buf) {
+        buf = await decodeStemBuffer(url)
+        buffersRef.current[stem] = buf
+      }
+      loaded.push([stem, buf])
+    }
+    setPreparingAudio(false)
+
+    const maxDur = Math.max(...loaded.map(([, b]) => b.duration), duration || 0)
+    if (maxDur > 0) setDuration(maxDur)
+
+    const safeOffset = Math.max(0, Math.min(songOffsetSec, Math.max(0, maxDur - 0.05)))
+    const anySolo = Object.values(soloed).some(Boolean)
+    if (masterGainRef.current) masterGainRef.current.gain.value = masterVol
+
+    const when = ctx.currentTime + 0.02
+    anchorCtxTimeRef.current = when
+    anchorSongTimeRef.current = safeOffset
+    setCurrentTime(safeOffset)
+
+    for (const [stem, buf] of loaded) {
+      if (safeOffset >= buf.duration) continue
+      const src = ctx.createBufferSource()
+      src.buffer = buf
+      src.playbackRate.value = liveTempoRef.current
+      src.detune.value = liveSemitonesRef.current * 100
+
+      const gain = ctx.createGain()
+      const panner = ctx.createStereoPanner()
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 256
+
+      const isMutedBySolo = anySolo && !soloed[stem]
+      const silenced = Boolean(muted[stem] || isMutedBySolo)
+      const trackVol = volumes[stem] ?? 1
+      gain.gain.value = silenced ? 0 : trackVol
+      panner.pan.value = pans[stem] ?? 0
+
+      src.connect(gain)
+      gain.connect(panner)
+      panner.connect(analyser)
+      analyser.connect(mGain)
+
+      src.start(when, Math.min(safeOffset, Math.max(0, buf.duration - 0.02)))
+      activeSourcesRef.current[stem] = { source: src, gain, panner, analyser }
+    }
+
+    if (shouldSetPlaying) {
+      isPlayingRef.current = true
+      setIsPlaying(true)
     }
   }
 
+  // Precargar buffers de los stems al abrir un proyecto completado
   useEffect(() => {
-    Object.values(audioRefs.current).forEach((a) => a.pause())
-    audioRefs.current = {}
-    graphRef.current = {}
+    stopActiveSources()
+    buffersRef.current = {}
+    isPlayingRef.current = false
     setIsPlaying(false)
     setCurrentTime(0)
     setDuration(job.duration_seconds || 0)
+    setLiveSemitones(Number(job.parameters?.semitones || 0))
+    setLiveTempo(Number(job.parameters?.tempo_rate || 1.0))
     setMuted({})
     setSoloed({})
     setPans({})
@@ -562,31 +639,81 @@ export function Mixer({ job }: { job: AudioJob }) {
     } else {
       setVolumes({})
     }
-  }, [job.id, hasDryWet, wetKey])
 
+    if (job.status === "completed" && stems.length > 0) {
+      let cancelled = false
+      Promise.all(
+        stems.map(async ([stem, url]) => {
+          const buf = await decodeStemBuffer(url)
+          return [stem, buf] as const
+        })
+      )
+        .then((pairs) => {
+          if (cancelled) return
+          let maxD = job.duration_seconds || 0
+          for (const [stem, buf] of pairs) {
+            buffersRef.current[stem] = buf
+            if (buf.duration > maxD) maxD = buf.duration
+          }
+          if (maxD > 0) setDuration(maxD)
+        })
+        .catch(() => {})
+      return () => { cancelled = true }
+    }
+  }, [job.id, job.status, hasDryWet, wetKey])
+
+  // Actualizar ganancia, paneo y master en tiempo real
   useEffect(() => {
     const anySolo = Object.values(soloed).some(Boolean)
     if (masterGainRef.current) {
       masterGainRef.current.gain.value = masterVol
     }
-    Object.entries(audioRefs.current).forEach(([stem, audio]) => {
+    Object.entries(activeSourcesRef.current).forEach(([stem, node]) => {
       const isMutedBySolo = anySolo && !soloed[stem]
       const silenced = Boolean(muted[stem] || isMutedBySolo)
       const trackVol = volumes[stem] ?? 1
-      const trackPan = pans[stem] ?? 0
-      audio.muted = silenced
-
-      const g = graphRef.current[stem]
-      if (g) {
-        g.gain.gain.value = silenced ? 0 : trackVol
-        g.panner.pan.value = trackPan
-        audio.volume = 1
-      } else {
-        audio.volume = Math.max(0, Math.min(1, trackVol * masterVol))
-      }
+      node.gain.gain.value = silenced ? 0 : trackVol
+      node.panner.pan.value = pans[stem] ?? 0
     })
   }, [muted, soloed, volumes, pans, masterVol])
 
+  // Actualizar tono (detune) y velocidad (playbackRate) en tiempo real mientras suena
+  useEffect(() => {
+    const ctx = playCtxRef.current
+    if (isPlayingRef.current && ctx) {
+      const nowPos = getCurrentSongPos()
+      anchorCtxTimeRef.current = ctx.currentTime
+      anchorSongTimeRef.current = nowPos
+    }
+    Object.values(activeSourcesRef.current).forEach((node) => {
+      node.source.detune.value = liveSemitones * 100
+      node.source.playbackRate.value = liveTempo
+    })
+  }, [liveSemitones, liveTempo])
+
+  // Reloj de progreso y Loop A-B
+  useEffect(() => {
+    if (!isPlaying) return
+    const timer = setInterval(() => {
+      const pos = getCurrentSongPos()
+      if (loopActive && loopA !== null && loopB !== null && loopB > loopA && pos >= loopB) {
+        startSourcesFrom(loopA, true)
+        return
+      }
+      if (duration > 0 && pos >= duration) {
+        stopActiveSources()
+        isPlayingRef.current = false
+        setIsPlaying(false)
+        setCurrentTime(0)
+        return
+      }
+      setCurrentTime(pos)
+    }, 50)
+
+    return () => clearInterval(timer)
+  }, [isPlaying, loopActive, loopA, loopB, duration])
+
+  // Vúmetros en vivo
   useEffect(() => {
     if (!isPlaying) {
       setLevels({})
@@ -598,15 +725,14 @@ export function Mixer({ job }: { job: AudioJob }) {
 
     const tick = () => {
       const nextLevels: Record<string, number> = {}
-      Object.entries(graphRef.current).forEach(([stem, g]) => {
-        g.analyser.getByteTimeDomainData(buf)
+      Object.entries(activeSourcesRef.current).forEach(([stem, node]) => {
+        node.analyser.getByteTimeDomainData(buf)
         let sum = 0
         for (let i = 0; i < buf.length; i++) {
           const v = (buf[i] - 128) / 128
           sum += v * v
         }
-        const rms = Math.sqrt(sum / buf.length)
-        nextLevels[stem] = Math.min(1, rms * 3.2)
+        nextLevels[stem] = Math.min(1, Math.sqrt(sum / buf.length) * 3.4)
       })
       setLevels(nextLevels)
 
@@ -617,7 +743,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           const v = (buf[i] - 128) / 128
           sum += v * v
         }
-        setMasterLevel(Math.min(1, Math.sqrt(sum / buf.length) * 3.2))
+        setMasterLevel(Math.min(1, Math.sqrt(sum / buf.length) * 3.4))
       }
 
       rafId = requestAnimationFrame(tick)
@@ -627,31 +753,11 @@ export function Mixer({ job }: { job: AudioJob }) {
     return () => cancelAnimationFrame(rafId)
   }, [isPlaying])
 
-  useEffect(() => {
-    if (!isPlaying) return
-    const timer = setInterval(() => {
-      const audios = Object.values(audioRefs.current)
-      if (!audios.length) return
-      const master = audios[0]
-      const t = master.currentTime
-      setCurrentTime(t)
-
-      if (loopActive && loopA !== null && loopB !== null && loopB > loopA && t >= loopB) {
-        audios.forEach((a) => { a.currentTime = loopA })
-        setCurrentTime(loopA)
-      } else if (master.ended) {
-        setIsPlaying(false)
-      }
-    }, 50)
-
-    return () => clearInterval(timer)
-  }, [isPlaying, loopActive, loopA, loopB])
-
+  // Metrónomo Click sincronizado con la velocidad actual
   useEffect(() => {
     if (!isPlaying || !metronomeOn || !job.detected_bpm) return
 
-    const tempoRate = Number(job.parameters?.tempo_rate || 1.0)
-    const effectiveBpm = job.detected_bpm * tempoRate
+    const effectiveBpm = Math.max(30, job.detected_bpm * liveTempo)
     const intervalMs = (60 / effectiveBpm) * 1000
 
     if (!metroCtxRef.current) metroCtxRef.current = new AudioContext()
@@ -676,39 +782,37 @@ export function Mixer({ job }: { job: AudioJob }) {
     playClick()
     const id = setInterval(playClick, intervalMs)
     return () => clearInterval(id)
-  }, [isPlaying, metronomeOn, job.detected_bpm, job.parameters?.tempo_rate])
+  }, [isPlaying, metronomeOn, job.detected_bpm, liveTempo])
 
   const seekAll = (time: number) => {
     const clamped = Math.max(0, Math.min(time, duration || 0))
-    Object.values(audioRefs.current).forEach((a) => { a.currentTime = clamped })
     setCurrentTime(clamped)
+    if (isPlayingRef.current) {
+      startSourcesFrom(clamped, true)
+    } else {
+      anchorSongTimeRef.current = clamped
+    }
   }
 
   const togglePlayAll = () => {
-    const audios = Object.values(audioRefs.current)
-    if (!audios.length) return
-
-    ensureAudioGraph()
-
-    if (isPlaying) {
-      audios.forEach((a) => a.pause())
+    if (!stems.length) return
+    if (isPlayingRef.current) {
+      const pausedAt = getCurrentSongPos()
+      stopActiveSources()
+      isPlayingRef.current = false
       setIsPlaying(false)
+      anchorSongTimeRef.current = pausedAt
+      setCurrentTime(pausedAt)
     } else {
-      const targetTime = audios[0].currentTime
-      audios.forEach((a) => {
-        a.currentTime = targetTime
-        a.play().catch(() => {})
-      })
-      setIsPlaying(true)
+      startSourcesFrom(currentTime, true)
     }
   }
 
   const stopAll = () => {
-    Object.values(audioRefs.current).forEach((a) => {
-      a.pause()
-      a.currentTime = 0
-    })
+    stopActiveSources()
+    isPlayingRef.current = false
     setIsPlaying(false)
+    anchorSongTimeRef.current = 0
     setCurrentTime(0)
   }
 
@@ -761,11 +865,9 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   const buildDawPrefix = () => {
     const base = job.title.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_")
-    const bpmTag = job.detected_bpm ? `_${Math.round(job.detected_bpm)}BPM` : ""
-    const keyTag = job.detected_key
-      ? `_${job.detected_key.replace(" Major", "Maj").replace(" minor", "m").replace(/\s+/g, "")}`
-      : ""
-    return `${base}${bpmTag}${keyTag}`
+    const bpmTag = job.detected_bpm ? `_${Math.round(job.detected_bpm * liveTempo)}BPM` : ""
+    const pitchTag = liveSemitones !== 0 ? `_${liveSemitones > 0 ? "+" : ""}${liveSemitones}st` : ""
+    return `${base}${bpmTag}${pitchTag}`
   }
 
   const handleZipDownload = async () => {
@@ -795,8 +897,7 @@ export function Mixer({ job }: { job: AudioJob }) {
     }
   }
 
-  const semitones = Number(job.parameters?.semitones || 0)
-  const newKey = transposeKey(job.detected_key, semitones)
+  const newKey = transposeKey(job.detected_key, liveSemitones)
   const progressRatio = duration > 0 ? Math.min(1, currentTime / duration) : 0
   const progressPct = progressRatio * 100
   const dawPrefix = buildDawPrefix()
@@ -808,13 +909,13 @@ export function Mixer({ job }: { job: AudioJob }) {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
         <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
           <Music className="w-4 h-4 text-violet-400 shrink-0" />
-          <h2 className="font-semibold text-sm sm:text-base text-white truncate max-w-[320px] sm:max-w-[420px]">
+          <h2 className="font-semibold text-sm sm:text-base text-white truncate max-w-[300px] sm:max-w-[400px]">
             {job.title}
           </h2>
           <span className="text-xs text-zinc-400 font-mono">
             {duration > 0 ? `· ${formatTime(duration)}` : ""}
             {stems.length > 0 ? ` · ${stems.length} Stems` : ""}
-            {job.detected_bpm ? ` · ${job.detected_bpm} BPM` : ""}
+            {job.detected_bpm ? ` · ${Math.round(job.detected_bpm * liveTempo)} BPM` : ""}
             {job.detected_key ? ` · ${job.detected_key}${newKey ? ` → ${newKey}` : ""}` : ""}
           </span>
           <span
@@ -851,6 +952,60 @@ export function Mixer({ job }: { job: AudioJob }) {
           </div>
         )}
       </div>
+
+      {/* Barra de Tono y Velocidad en Tiempo Real */}
+      {job.status === "completed" && stems.length > 0 && (
+        <div className="glass-card rounded-xl px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+          <div className="md:col-span-5 space-y-1">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-zinc-300 font-medium">Tono en vivo (Pitch)</span>
+              <span className="font-mono text-violet-300 font-semibold">
+                {liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st
+                {newKey ? ` (${newKey})` : ""}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-12}
+              max={12}
+              step={1}
+              value={liveSemitones}
+              onChange={(e) => setLiveSemitones(Number(e.target.value))}
+              className="w-full auralis-slider"
+            />
+          </div>
+
+          <div className="md:col-span-5 space-y-1">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-zinc-300 font-medium">Velocidad en vivo (Tempo)</span>
+              <span className="font-mono text-cyan-300 font-semibold">
+                {Math.round(liveTempo * 100)}% ({liveTempo.toFixed(2)}x)
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.75}
+              max={1.25}
+              step={0.05}
+              value={liveTempo}
+              onChange={(e) => setLiveTempo(Number(e.target.value))}
+              className="w-full auralis-slider"
+            />
+          </div>
+
+          <div className="md:col-span-2 flex justify-end">
+            <button
+              type="button"
+              onClick={() => { setLiveSemitones(0); setLiveTempo(1.0) }}
+              disabled={liveSemitones === 0 && Math.abs(liveTempo - 1.0) < 0.001}
+              title="Restablecer tono (0 st) y velocidad (100%)"
+              className="px-2.5 py-1.5 rounded-lg border border-white/10 bg-black/40 hover:bg-white/[0.08] disabled:opacity-35 text-[11px] text-zinc-300 hover:text-white flex items-center gap-1 cursor-pointer transition"
+            >
+              <RotateCcw className="w-3 h-3" /> Reset
+            </button>
+          </div>
+        </div>
+      )}
 
       {job.status === "completed" && vocalRange && (
         <div className="bg-amber-500/10 border border-amber-500/25 rounded-xl p-3 text-xs text-amber-200">
@@ -974,9 +1129,7 @@ export function Mixer({ job }: { job: AudioJob }) {
             </div>
           )}
 
-          {/* Área de Consola con Regla Alineada y Playhead Continuo */}
           <div className="relative space-y-2.5">
-            {/* Regla de Tiempo (alineada sobre la columna de ondas) */}
             <div className="hidden md:flex items-end gap-3 px-3.5 pb-1 border-b border-white/[0.06]">
               <div className="w-[270px] shrink-0 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
                 Canales · Pan · dB · VU
@@ -988,7 +1141,6 @@ export function Mixer({ job }: { job: AudioJob }) {
                     <span className="w-px h-1.5 bg-white/15 mt-0.5" />
                   </div>
                 ))}
-                {/* Cápsula flotante del Playhead */}
                 <div
                   className="absolute -top-0.5 -translate-x-1/2 px-1.5 py-0.5 rounded bg-violet-600 text-[9px] font-mono font-semibold text-white shadow-[0_0_12px_rgba(139,92,246,0.9)] pointer-events-none z-20"
                   style={{ left: `${progressPct}%` }}
@@ -1007,9 +1159,7 @@ export function Mixer({ job }: { job: AudioJob }) {
               </div>
             </div>
 
-            {/* Pistas + Línea Vertical Continua del Playhead */}
             <div className="relative space-y-2">
-              {/* Línea Playhead Continua sobre todas las ondas (desktop) */}
               <div className="hidden md:flex pointer-events-none absolute inset-y-0 left-0 right-0 px-3.5 gap-3 z-10">
                 <div className="w-[270px] shrink-0" />
                 <div className="relative flex-1">
@@ -1037,21 +1187,8 @@ export function Mixer({ job }: { job: AudioJob }) {
                       silenced ? "opacity-45" : "opacity-100"
                     }`}
                   >
-                    <audio
-                      ref={(el) => { if (el) audioRefs.current[stem] = el }}
-                      src={url}
-                      crossOrigin="anonymous"
-                      preload="auto"
-                      onLoadedMetadata={(e) => {
-                        const d = e.currentTarget.duration
-                        if (d && Number.isFinite(d) && d > duration) setDuration(d)
-                      }}
-                    />
-
                     <div className="flex flex-col md:flex-row md:items-center gap-3">
-                      {/* Bloque Izquierdo de Controles de Estudio (Exacto a la Maqueta) */}
                       <div className="flex items-center justify-between md:justify-start gap-3 md:w-[270px] shrink-0">
-                        {/* Barra lateral + Nombre + S / M / Descarga */}
                         <div className="flex items-center gap-2.5 min-w-[126px]">
                           <span className={`w-1 h-12 rounded-full shrink-0 ${theme.bar}`} />
                           <div className="space-y-1.5 min-w-0">
@@ -1098,7 +1235,6 @@ export function Mixer({ job }: { job: AudioJob }) {
                           </div>
                         </div>
 
-                        {/* Perilla de Paneo L <> R */}
                         <RotaryKnob
                           value={pan}
                           min={-1}
@@ -1110,21 +1246,18 @@ export function Mixer({ job }: { job: AudioJob }) {
                           onChange={(val) => setPans((p) => ({ ...p, [stem]: val }))}
                         />
 
-                        {/* Fader Vertical en dB */}
                         <VerticalFader
                           value={vol}
                           accentHex={theme.hex}
                           onChange={(val) => setVolumes((p) => ({ ...p, [stem]: val }))}
                         />
 
-                        {/* Vúmetro Estéreo Vertical LED */}
                         <VerticalVuMeter
                           level={silenced ? 0 : levels[stem] || 0}
                           accentHex={theme.hex}
                         />
                       </div>
 
-                      {/* Bloque Derecho: Onda Real Full-Width */}
                       <StemWaveform
                         url={url}
                         hex={theme.hex}
@@ -1140,29 +1273,28 @@ export function Mixer({ job }: { job: AudioJob }) {
             </div>
           </div>
 
-          {/* Dock Inferior de Transporte + Master VU + Perilla Master + Exportar ZIP */}
+          {/* Dock Inferior */}
           <div className="glass-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-4">
-            {/* Izquierda: Tiempo + Nombre */}
             <div className="min-w-[140px]">
               <div className="flex items-center gap-2 font-mono text-xs text-white">
                 <span>{formatTime(currentTime)}</span>
                 <span className="text-zinc-500">/ {formatTime(duration)}</span>
               </div>
               <div className="text-[11px] text-zinc-400 truncate max-w-[180px] mt-0.5">
-                {job.title}
+                {preparingAudio ? "Cargando stems..." : job.title}
               </div>
             </div>
 
-            {/* Centro: Transporte + Loop A-B + Click */}
             <div className="flex items-center gap-2 flex-wrap justify-center">
               <button onClick={() => seekAll(currentTime - 5)} title="-5s" className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer transition">
                 <SkipBack className="w-4 h-4" />
               </button>
               <button
                 onClick={togglePlayAll}
-                className="w-10 h-10 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white flex items-center justify-center cursor-pointer transition glow-violet"
+                disabled={preparingAudio}
+                className="w-10 h-10 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white flex items-center justify-center cursor-pointer transition glow-violet"
               >
-                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                {preparingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
               </button>
               <button onClick={stopAll} title="Detener y volver al inicio" className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer transition">
                 <Square className="w-3.5 h-3.5 fill-current" />
@@ -1197,7 +1329,6 @@ export function Mixer({ job }: { job: AudioJob }) {
               )}
             </div>
 
-            {/* Derecha: Master VU + Master Knob + Exportar Stems ZIP */}
             <div className="flex items-center gap-3">
               <MasterVuMeter level={masterLevel} />
               <div className="flex items-center gap-1.5">
@@ -1228,7 +1359,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500 px-1">
             <span className="flex items-center gap-1.5">
               <Keyboard className="w-3 h-3" />
-              Espacio: Play/Pausa · ← / →: ±5s · Doble clic en perillas/faders para resetear
+              Espacio: Play/Pausa · ← / →: ±5s · Tono y Velocidad en tiempo real sin re-procesar
             </span>
             <span>Clic en cualquier onda para saltar · ↓ descarga pista individual</span>
           </div>
