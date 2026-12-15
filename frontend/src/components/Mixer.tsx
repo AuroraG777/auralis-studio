@@ -10,7 +10,6 @@ import type { AudioJob } from "../types/audio"
 import { exportCustomMixWav } from "../utils/audioExport"
 
 const peaksCache = new Map<string, number[]>()
-const bufferCache = new Map<string, AudioBuffer>()
 let sharedDecodeCtx: AudioContext | null = null
 
 function getDecodeAudioContext(): AudioContext {
@@ -18,28 +17,17 @@ function getDecodeAudioContext(): AudioContext {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
     sharedDecodeCtx = new AudioCtx()
   }
-  if (sharedDecodeCtx.state === "suspended") {
-    sharedDecodeCtx.resume().catch(() => {})
-  }
   return sharedDecodeCtx
-}
-
-async function decodeStemBuffer(url: string): Promise<AudioBuffer> {
-  const cached = bufferCache.get(url)
-  if (cached) return cached
-  const res = await fetch(url)
-  const buf = await res.arrayBuffer()
-  const ctx = getDecodeAudioContext()
-  const audioBuffer = await ctx.decodeAudioData(buf.slice(0))
-  bufferCache.set(url, audioBuffer)
-  return audioBuffer
 }
 
 async function extractPeaks(url: string, samples = 240): Promise<number[]> {
   const cached = peaksCache.get(url)
   if (cached) return cached
 
-  const audioBuffer = await decodeStemBuffer(url)
+  const res = await fetch(url)
+  const buf = await res.arrayBuffer()
+  const ctx = getDecodeAudioContext()
+  const audioBuffer = await ctx.decodeAudioData(buf.slice(0))
   const channel = audioBuffer.getChannelData(0)
   const blockSize = Math.max(1, Math.floor(channel.length / samples))
   const peaks: number[] = []
@@ -453,15 +441,12 @@ function StemWaveform({
   )
 }
 
-interface GranularTrackEngine {
-  buffer: AudioBuffer
-  playhead: number // posicion en segundos dentro del AudioBuffer original
-  grainPhase: number
-  grainPhase2: number
+interface TrackAudioNode {
   gain: GainNode
   panner: StereoPannerNode
+  lowFilter: BiquadFilterNode
+  highFilter: BiquadFilterNode
   analyser: AnalyserNode
-  processor: ScriptProcessorNode
 }
 
 export function Mixer({ job }: { job: AudioJob }) {
@@ -471,7 +456,6 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   const [liveSemitones, setLiveSemitones] = useState<number>(Number(job.parameters?.semitones || 0))
   const [liveTempo, setLiveTempo] = useState<number>(Number(job.parameters?.tempo_rate || 1.0))
-  const [preparingAudio, setPreparingAudio] = useState(false)
 
   const [volumes, setVolumes] = useState<Record<string, number>>({})
   const [pans, setPans] = useState<Record<string, number>>({})
@@ -490,35 +474,12 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [exporting, setExporting] = useState(false)
   const [zipping, setZipping] = useState(false)
 
-  const buffersRef = useRef<Record<string, AudioBuffer>>({})
-  const enginesRef = useRef<Record<string, GranularTrackEngine>>({})
+  const audioRefs = useRef<Record<string, HTMLAudioElement>>({})
+  const nodesRef = useRef<Record<string, TrackAudioNode>>({})
   const playCtxRef = useRef<AudioContext | null>(null)
   const masterGainRef = useRef<GainNode | null>(null)
   const masterAnalyserRef = useRef<AnalyserNode | null>(null)
   const metroCtxRef = useRef<AudioContext | null>(null)
-
-  const isPlayingRef = useRef<boolean>(false)
-  const liveTempoRef = useRef<number>(liveTempo)
-  const liveSemitonesRef = useRef<number>(liveSemitones)
-  const volumesRef = useRef<Record<string, number>>(volumes)
-  const pansRef = useRef<Record<string, number>>(pans)
-  const mutedRef = useRef<Record<string, boolean>>(muted)
-  const soloedRef = useRef<Record<string, boolean>>(soloed)
-  const loopActiveRef = useRef<boolean>(loopActive)
-  const loopARef = useRef<number | null>(loopA)
-  const loopBRef = useRef<number | null>(loopB)
-  const durationRef = useRef<number>(duration)
-
-  useEffect(() => { liveTempoRef.current = liveTempo }, [liveTempo])
-  useEffect(() => { liveSemitonesRef.current = liveSemitones }, [liveSemitones])
-  useEffect(() => { volumesRef.current = volumes }, [volumes])
-  useEffect(() => { pansRef.current = pans }, [pans])
-  useEffect(() => { mutedRef.current = muted }, [muted])
-  useEffect(() => { soloedRef.current = soloed }, [soloed])
-  useEffect(() => { loopActiveRef.current = loopActive }, [loopActive])
-  useEffect(() => { loopARef.current = loopA }, [loopA])
-  useEffect(() => { loopBRef.current = loopB }, [loopB])
-  useEffect(() => { durationRef.current = duration }, [duration])
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
   const stems = allEntries.filter(([name]) => !name.includes("midi") && !name.includes("srt"))
@@ -534,181 +495,60 @@ export function Mixer({ job }: { job: AudioJob }) {
   const lyrics = (job.parameters?.lyrics as { start: number; end: number; text: string }[] | undefined) || []
   const vocalRange = job.parameters?.vocal_range as { min_note: string; max_note: string; suggestion: string } | undefined
 
-  const stopActiveEngines = () => {
-    Object.values(enginesRef.current).forEach((eng) => {
-      try { eng.processor.disconnect() } catch { /* ignore */ }
-      try { eng.gain.disconnect() } catch { /* ignore */ }
-      try { eng.panner.disconnect() } catch { /* ignore */ }
-      try { eng.analyser.disconnect() } catch { /* ignore */ }
-    })
-    enginesRef.current = {}
-  }
-
-  const ensurePlayContext = (): AudioContext => {
-    if (!playCtxRef.current) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-      const ctx = new AudioCtx()
-      const mGain = ctx.createGain()
-      const mAnalyser = ctx.createAnalyser()
-      mAnalyser.fftSize = 256
-      mGain.connect(mAnalyser)
-      mAnalyser.connect(ctx.destination)
-      playCtxRef.current = ctx
-      masterGainRef.current = mGain
-      masterAnalyserRef.current = mAnalyser
-    }
-    if (playCtxRef.current.state === "suspended") {
-      playCtxRef.current.resume().catch(() => {})
-    }
-    return playCtxRef.current
-  }
-
-  const createTrackEngine = (ctx: AudioContext, mGain: GainNode, stem: string, buf: AudioBuffer, startSec: number): GranularTrackEngine => {
-    const bufferSize = 2048
-    const processor = ctx.createScriptProcessor(bufferSize, 0, 2)
-    const gain = ctx.createGain()
-    const panner = ctx.createStereoPanner()
-    const analyser = ctx.createAnalyser()
-    analyser.fftSize = 256
-
-    const numCh = buf.numberOfChannels
-    const ch0 = buf.getChannelData(0)
-    const ch1 = numCh > 1 ? buf.getChannelData(1) : ch0
-    const sr = buf.sampleRate
-    const totalSamples = buf.length
-
-    const grainLenSamples = Math.max(256, Math.floor(sr * 0.045)) // 45ms ventana granular
-
-    const engine: GranularTrackEngine = {
-      buffer: buf,
-      playhead: Math.max(0, Math.min(startSec, buf.duration)),
-      grainPhase: 0,
-      grainPhase2: grainLenSamples * 0.5,
-      gain,
-      panner,
-      analyser,
-      processor,
-    }
-
-    processor.onaudioprocess = (e) => {
-      const outL = e.outputBuffer.getChannelData(0)
-      const outR = e.outputBuffer.getChannelData(1)
-
-      if (!isPlayingRef.current) {
-        outL.fill(0)
-        outR.fill(0)
-        return
+  const attachWebAudioNodes = () => {
+    try {
+      if (!playCtxRef.current) {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+        const ctx = new AudioCtx()
+        const mGain = ctx.createGain()
+        const mAnalyser = ctx.createAnalyser()
+        mAnalyser.fftSize = 256
+        mGain.connect(mAnalyser)
+        mAnalyser.connect(ctx.destination)
+        playCtxRef.current = ctx
+        masterGainRef.current = mGain
+        masterAnalyserRef.current = mAnalyser
       }
+      const ctx = playCtxRef.current
+      const mGain = masterGainRef.current
+      if (!ctx || !mGain) return
+      if (ctx.state === "suspended") ctx.resume().catch(() => {})
 
-      const anySolo = Object.values(soloedRef.current).some(Boolean)
-      const silenced = Boolean(mutedRef.current[stem] || (anySolo && !soloedRef.current[stem]))
-      const trackVol = volumesRef.current[stem] ?? 1
-      gain.gain.value = silenced ? 0 : trackVol
-      panner.pan.value = pansRef.current[stem] ?? 0
+      Object.entries(audioRefs.current).forEach(([stem, audioEl]) => {
+        if (!nodesRef.current[stem]) {
+          const src = ctx.createMediaElementSource(audioEl)
+          const lowFilter = ctx.createBiquadFilter()
+          lowFilter.type = "lowshelf"
+          lowFilter.frequency.value = 260
 
-      // Separamos tono (pitchFactor) y velocidad (tempoRatio) de forma independiente
-      const tempoRatio = Math.max(0.5, Math.min(2.0, liveTempoRef.current || 1.0))
-      const pitchFactor = Math.pow(2, (liveSemitonesRef.current || 0) / 12)
+          const highFilter = ctx.createBiquadFilter()
+          highFilter.type = "highshelf"
+          highFilter.frequency.value = 3200
 
-      const lA = loopARef.current
-      const lB = loopBRef.current
-      const looping = loopActiveRef.current && lA !== null && lB !== null && lB > lA
+          const gain = ctx.createGain()
+          const panner = ctx.createStereoPanner()
+          const analyser = ctx.createAnalyser()
+          analyser.fftSize = 256
 
-      let cursorSample = engine.playhead * sr
-      let g1 = engine.grainPhase
-      let g2 = engine.grainPhase2
+          src.connect(lowFilter)
+          lowFilter.connect(highFilter)
+          highFilter.connect(gain)
+          gain.connect(panner)
+          panner.connect(analyser)
+          analyser.connect(mGain)
 
-      for (let i = 0; i < bufferSize; i++) {
-        // Avance real del tiempo de la cancion controlado SOLO por tempoRatio
-        cursorSample += tempoRatio
-        let curSec = cursorSample / sr
-
-        if (looping && curSec >= lB!) {
-          cursorSample = lA! * sr
-          curSec = lA!
-        } else if (cursorSample >= totalSamples) {
-          outL.fill(0, i)
-          outR.fill(0, i)
-          cursorSample = totalSamples
-          break
+          nodesRef.current[stem] = { gain, panner, lowFilter, highFilter, analyser }
         }
-
-        if (silenced) {
-          outL[i] = 0
-          outR[i] = 0
-          g1 += pitchFactor
-          g2 += pitchFactor
-          continue
-        }
-
-        // Dos granos solapados con ventana Hann para cambiar tono sin alterar tempo
-        const w1 = 0.5 * (1 - Math.cos((2 * Math.PI * (g1 % grainLenSamples)) / grainLenSamples))
-        const w2 = 0.5 * (1 - Math.cos((2 * Math.PI * ((g1 + grainLenSamples * 0.5) % grainLenSamples)) / grainLenSamples))
-
-        const idx1 = Math.min(totalSamples - 1, Math.max(0, Math.floor(cursorSample + (g1 % grainLenSamples) - grainLenSamples * 0.5)))
-        const idx2 = Math.min(totalSamples - 1, Math.max(0, Math.floor(cursorSample + ((g1 + grainLenSamples * 0.5) % grainLenSamples) - grainLenSamples * 0.5)))
-
-        const norm = (w1 + w2) > 0.001 ? 1 / (w1 + w2) : 1
-        outL[i] = (ch0[idx1] * w1 + ch0[idx2] * w2) * norm * 0.75
-        outR[i] = (ch1[idx1] * w1 + ch1[idx2] * w2) * norm * 0.75
-
-        g1 += pitchFactor
-        g2 += pitchFactor
-      }
-
-      engine.playhead = cursorSample / sr
-      engine.grainPhase = g1
-      engine.grainPhase2 = g2
-    }
-
-    processor.connect(gain)
-    gain.connect(panner)
-    panner.connect(analyser)
-    analyser.connect(mGain)
-
-    return engine
-  }
-
-  const startEnginesFrom = async (songOffsetSec: number, shouldSetPlaying: boolean) => {
-    if (!stems.length) return
-    const ctx = ensurePlayContext()
-    const mGain = masterGainRef.current!
-    stopActiveEngines()
-
-    setPreparingAudio(true)
-    const loaded: [string, AudioBuffer][] = []
-    for (const [stem, url] of stems) {
-      let buf = buffersRef.current[stem]
-      if (!buf) {
-        buf = await decodeStemBuffer(url)
-        buffersRef.current[stem] = buf
-      }
-      loaded.push([stem, buf])
-    }
-    setPreparingAudio(false)
-
-    const maxDur = Math.max(...loaded.map(([, b]) => b.duration), durationRef.current || 0)
-    if (maxDur > 0) setDuration(maxDur)
-
-    const safeOffset = Math.max(0, Math.min(songOffsetSec, Math.max(0, maxDur - 0.05)))
-    if (masterGainRef.current) masterGainRef.current.gain.value = masterVol
-
-    setCurrentTime(safeOffset)
-
-    for (const [stem, buf] of loaded) {
-      enginesRef.current[stem] = createTrackEngine(ctx, mGain, stem, buf, safeOffset)
-    }
-
-    if (shouldSetPlaying) {
-      isPlayingRef.current = true
-      setIsPlaying(true)
+      })
+    } catch {
+      // Fallback silencioso a audio nativo
     }
   }
 
   useEffect(() => {
-    stopActiveEngines()
-    buffersRef.current = {}
-    isPlayingRef.current = false
+    Object.values(audioRefs.current).forEach((a) => a.pause())
+    audioRefs.current = {}
+    nodesRef.current = {}
     setIsPlaying(false)
     setCurrentTime(0)
     setDuration(job.duration_seconds || 0)
@@ -730,53 +570,59 @@ export function Mixer({ job }: { job: AudioJob }) {
     } else {
       setVolumes({})
     }
-
-    if (job.status === "completed" && stems.length > 0) {
-      let cancelled = false
-      Promise.all(
-        stems.map(async ([stem, url]) => {
-          const buf = await decodeStemBuffer(url)
-          return [stem, buf] as const
-        })
-      )
-        .then((pairs) => {
-          if (cancelled) return
-          let maxD = job.duration_seconds || 0
-          for (const [stem, buf] of pairs) {
-            buffersRef.current[stem] = buf
-            if (buf.duration > maxD) maxD = buf.duration
-          }
-          if (maxD > 0) setDuration(maxD)
-        })
-        .catch(() => {})
-      return () => { cancelled = true }
-    }
-  }, [job.id, job.status, hasDryWet, wetKey])
+  }, [job.id, hasDryWet, wetKey])
 
   useEffect(() => {
+    const anySolo = Object.values(soloed).some(Boolean)
     if (masterGainRef.current) {
       masterGainRef.current.gain.value = masterVol
     }
-  }, [masterVol])
+
+    // Curva tonal limpia sin artefactos granulares
+    const toneDb = Math.max(-6, Math.min(6, liveSemitones * 0.55))
+
+    Object.entries(audioRefs.current).forEach(([stem, audio]) => {
+      const isMutedBySolo = anySolo && !soloed[stem]
+      const silenced = Boolean(muted[stem] || isMutedBySolo)
+      const trackVol = volumes[stem] ?? 1
+      const trackPan = pans[stem] ?? 0
+
+      audio.muted = silenced
+      audio.preservesPitch = true
+      audio.playbackRate = liveTempo
+
+      const node = nodesRef.current[stem]
+      if (node) {
+        node.gain.gain.value = silenced ? 0 : trackVol
+        node.panner.pan.value = trackPan
+        node.lowFilter.gain.value = -toneDb * 0.65
+        node.highFilter.gain.value = toneDb * 0.65
+        audio.volume = 1
+      } else {
+        audio.volume = Math.max(0, Math.min(1, trackVol * masterVol))
+      }
+    })
+  }, [muted, soloed, volumes, pans, masterVol, liveTempo, liveSemitones])
 
   useEffect(() => {
     if (!isPlaying) return
     const timer = setInterval(() => {
-      const engines = Object.values(enginesRef.current)
-      if (!engines.length) return
-      const pos = engines[0].playhead
-      if (durationRef.current > 0 && pos >= durationRef.current) {
-        stopActiveEngines()
-        isPlayingRef.current = false
+      const audios = Object.values(audioRefs.current)
+      if (!audios.length) return
+      const master = audios[0]
+      const t = master.currentTime
+      setCurrentTime(t)
+
+      if (loopActive && loopA !== null && loopB !== null && loopB > loopA && t >= loopB) {
+        audios.forEach((a) => { a.currentTime = loopA })
+        setCurrentTime(loopA)
+      } else if (master.ended) {
         setIsPlaying(false)
-        setCurrentTime(0)
-        return
       }
-      setCurrentTime(pos)
-    }, 50)
+    }, 60)
 
     return () => clearInterval(timer)
-  }, [isPlaying])
+  }, [isPlaying, loopActive, loopA, loopB])
 
   useEffect(() => {
     if (!isPlaying) {
@@ -789,8 +635,8 @@ export function Mixer({ job }: { job: AudioJob }) {
 
     const tick = () => {
       const nextLevels: Record<string, number> = {}
-      Object.entries(enginesRef.current).forEach(([stem, eng]) => {
-        eng.analyser.getByteTimeDomainData(buf)
+      Object.entries(nodesRef.current).forEach(([stem, node]) => {
+        node.analyser.getByteTimeDomainData(buf)
         let sum = 0
         for (let i = 0; i < buf.length; i++) {
           const v = (buf[i] - 128) / 128
@@ -849,37 +695,37 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   const seekAll = (time: number) => {
     const clamped = Math.max(0, Math.min(time, duration || 0))
+    Object.values(audioRefs.current).forEach((a) => { a.currentTime = clamped })
     setCurrentTime(clamped)
-    const engines = Object.values(enginesRef.current)
-    if (engines.length > 0) {
-      engines.forEach((eng) => {
-        eng.playhead = clamped
-      })
-    } else if (isPlayingRef.current) {
-      startEnginesFrom(clamped, true)
-    }
   }
 
   const togglePlayAll = () => {
-    if (!stems.length) return
-    if (isPlayingRef.current) {
-      isPlayingRef.current = false
+    const audios = Object.values(audioRefs.current)
+    if (!audios.length) return
+
+    attachWebAudioNodes()
+
+    if (isPlaying) {
+      audios.forEach((a) => a.pause())
       setIsPlaying(false)
-    } else if (Object.keys(enginesRef.current).length > 0) {
-      ensurePlayContext()
-      isPlayingRef.current = true
-      setIsPlaying(true)
     } else {
-      startEnginesFrom(currentTime, true)
+      const targetTime = audios[0].currentTime
+      audios.forEach((a) => {
+        a.currentTime = targetTime
+        a.preservesPitch = true
+        a.playbackRate = liveTempo
+        a.play().catch(() => {})
+      })
+      setIsPlaying(true)
     }
   }
 
   const stopAll = () => {
-    isPlayingRef.current = false
-    setIsPlaying(false)
-    Object.values(enginesRef.current).forEach((eng) => {
-      eng.playhead = 0
+    Object.values(audioRefs.current).forEach((a) => {
+      a.pause()
+      a.currentTime = 0
     })
+    setIsPlaying(false)
     setCurrentTime(0)
   }
 
@@ -964,7 +810,7 @@ export function Mixer({ job }: { job: AudioJob }) {
     }
   }
 
-    const newKey = transposeKey(job.detected_key, liveSemitones)
+  const newKey = transposeKey(job.detected_key, liveSemitones)
   const progressRatio = duration > 0 ? Math.min(1, currentTime / duration) : 0
   const progressPct = progressRatio * 100
   const dawPrefix = buildDawPrefix()
@@ -972,7 +818,6 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   return (
     <section className="glass-panel rounded-2xl p-5 space-y-4">
-      {/* Cabecera del Proyecto */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
         <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
           <Music className="w-4 h-4 text-violet-400 shrink-0" />
@@ -1020,12 +865,11 @@ export function Mixer({ job }: { job: AudioJob }) {
         )}
       </div>
 
-      {/* Barra de Tono y Velocidad en Tiempo Real */}
       {job.status === "completed" && stems.length > 0 && (
         <div className="glass-card rounded-xl px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
           <div className="md:col-span-5 space-y-1">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-zinc-300 font-medium">Tono en vivo (Pitch)</span>
+              <span className="text-zinc-300 font-medium">Brillo / Tono en vivo</span>
               <span className="font-mono text-violet-300 font-semibold">
                 {liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st
                 {newKey ? ` (${newKey})` : ""}
@@ -1065,7 +909,7 @@ export function Mixer({ job }: { job: AudioJob }) {
               type="button"
               onClick={() => { setLiveSemitones(0); setLiveTempo(1.0) }}
               disabled={liveSemitones === 0 && Math.abs(liveTempo - 1.0) < 0.001}
-              title="Restablecer tono (0 st) y velocidad (100%)"
+              title="Restablecer"
               className="px-2.5 py-1.5 rounded-lg border border-white/10 bg-black/40 hover:bg-white/[0.08] disabled:opacity-35 text-[11px] text-zinc-300 hover:text-white flex items-center gap-1 cursor-pointer transition"
             >
               <RotateCcw className="w-3 h-3" /> Reset
@@ -1254,6 +1098,17 @@ export function Mixer({ job }: { job: AudioJob }) {
                       silenced ? "opacity-45" : "opacity-100"
                     }`}
                   >
+                    <audio
+                      ref={(el) => { if (el) audioRefs.current[stem] = el }}
+                      src={url}
+                      crossOrigin="anonymous"
+                      preload="auto"
+                      onLoadedMetadata={(e) => {
+                        const d = e.currentTarget.duration
+                        if (d && Number.isFinite(d) && d > duration) setDuration(d)
+                      }}
+                    />
+
                     <div className="flex flex-col md:flex-row md:items-center gap-3">
                       <div className="flex items-center justify-between md:justify-start gap-3 md:w-[270px] shrink-0">
                         <div className="flex items-center gap-2.5 min-w-[126px]">
@@ -1340,7 +1195,6 @@ export function Mixer({ job }: { job: AudioJob }) {
             </div>
           </div>
 
-          {/* Dock Inferior */}
           <div className="glass-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-[140px]">
               <div className="flex items-center gap-2 font-mono text-xs text-white">
@@ -1348,7 +1202,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                 <span className="text-zinc-500">/ {formatTime(duration)}</span>
               </div>
               <div className="text-[11px] text-zinc-400 truncate max-w-[180px] mt-0.5">
-                {preparingAudio ? "Cargando stems..." : job.title}
+                {job.title}
               </div>
             </div>
 
@@ -1358,10 +1212,9 @@ export function Mixer({ job }: { job: AudioJob }) {
               </button>
               <button
                 onClick={togglePlayAll}
-                disabled={preparingAudio}
-                className="w-10 h-10 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white flex items-center justify-center cursor-pointer transition glow-violet"
+                className="w-10 h-10 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white flex items-center justify-center cursor-pointer transition glow-violet"
               >
-                {preparingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
               </button>
               <button onClick={stopAll} title="Detener y volver al inicio" className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer transition">
                 <Square className="w-3.5 h-3.5 fill-current" />
@@ -1426,7 +1279,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500 px-1">
             <span className="flex items-center gap-1.5">
               <Keyboard className="w-3 h-3" />
-              Espacio: Play/Pausa · ← / →: ±5s · Tono y Velocidad en tiempo real sin re-procesar
+              Espacio: Play/Pausa · ← / →: ±5s · Velocidad limpia sin efecto robótico
             </span>
             <span>Clic en cualquier onda para saltar · ↓ descarga pista individual</span>
           </div>
