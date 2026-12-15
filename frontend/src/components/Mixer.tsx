@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import JSZip from "jszip"
+import * as Tone from "tone"
 import {
   Play, Pause, Square, Download, Loader2, Volume2,
   Repeat, SkipBack, SkipForward, Music,
@@ -479,6 +480,7 @@ export function Mixer({ job }: { job: AudioJob }) {
   const playCtxRef = useRef<AudioContext | null>(null)
   const masterGainRef = useRef<GainNode | null>(null)
   const masterAnalyserRef = useRef<AnalyserNode | null>(null)
+  const pitchShiftRef = useRef<Tone.PitchShift | null>(null)
   const metroCtxRef = useRef<AudioContext | null>(null)
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
@@ -500,14 +502,24 @@ export function Mixer({ job }: { job: AudioJob }) {
       if (!playCtxRef.current) {
         const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
         const ctx = new AudioCtx()
+        Tone.setContext(new Tone.Context(ctx))
         const mGain = ctx.createGain()
         const mAnalyser = ctx.createAnalyser()
         mAnalyser.fftSize = 256
-        mGain.connect(mAnalyser)
+        const shifter = new Tone.PitchShift({
+          pitch: liveSemitones,
+          windowSize: 0.12,
+          delayTime: 0,
+          feedback: 0,
+          wet: 1,
+        })
+        Tone.connect(mGain, shifter)
+        Tone.connect(shifter, mAnalyser)
         mAnalyser.connect(ctx.destination)
         playCtxRef.current = ctx
         masterGainRef.current = mGain
         masterAnalyserRef.current = mAnalyser
+        pitchShiftRef.current = shifter
       }
       const ctx = playCtxRef.current
       const mGain = masterGainRef.current
@@ -578,8 +590,9 @@ export function Mixer({ job }: { job: AudioJob }) {
       masterGainRef.current.gain.value = masterVol
     }
 
-    // Curva tonal limpia sin artefactos granulares
-    const toneDb = Math.max(-6, Math.min(6, liveSemitones * 0.55))
+    if (pitchShiftRef.current) {
+      pitchShiftRef.current.pitch = liveSemitones
+    }
 
     Object.entries(audioRefs.current).forEach(([stem, audio]) => {
       const isMutedBySolo = anySolo && !soloed[stem]
@@ -595,8 +608,6 @@ export function Mixer({ job }: { job: AudioJob }) {
       if (node) {
         node.gain.gain.value = silenced ? 0 : trackVol
         node.panner.pan.value = trackPan
-        node.lowFilter.gain.value = -toneDb * 0.65
-        node.highFilter.gain.value = toneDb * 0.65
         audio.volume = 1
       } else {
         audio.volume = Math.max(0, Math.min(1, trackVol * masterVol))
@@ -869,7 +880,7 @@ export function Mixer({ job }: { job: AudioJob }) {
         <div className="glass-card rounded-xl px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
           <div className="md:col-span-5 space-y-1">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-zinc-300 font-medium">Brillo / Tono en vivo</span>
+              <span className="text-zinc-300 font-medium">Tono en vivo (Pitch)</span>
               <span className="font-mono text-violet-300 font-semibold">
                 {liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st
                 {newKey ? ` (${newKey})` : ""}
@@ -1279,7 +1290,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500 px-1">
             <span className="flex items-center gap-1.5">
               <Keyboard className="w-3 h-3" />
-              Espacio: Play/Pausa · ← / →: ±5s · Velocidad limpia sin efecto robótico
+              Espacio: Play/Pausa · ← / →: ±5s · Tono y velocidad independientes en tiempo real
             </span>
             <span>Clic en cualquier onda para saltar · ↓ descarga pista individual</span>
           </div>
