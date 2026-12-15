@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import JSZip from "jszip"
 import {
-  Play, Pause, Download, Loader2, Volume2, VolumeX,
-  Repeat, RotateCcw, SkipBack, SkipForward, Music,
+  Play, Pause, Square, Download, Loader2, Volume2,
+  Repeat, SkipBack, SkipForward, Music,
   Disc3, Bell, Keyboard, Archive, Mic, SlidersHorizontal,
   Activity, Guitar, FileAudio, Subtitles, AlignLeft,
 } from "lucide-react"
@@ -10,17 +10,17 @@ import type { AudioJob } from "../types/audio"
 import { exportCustomMixWav } from "../utils/audioExport"
 
 const peaksCache = new Map<string, number[]>()
-let sharedAudioCtx: AudioContext | null = null
+let sharedDecodeCtx: AudioContext | null = null
 
 function getDecodeAudioContext(): AudioContext {
-  if (!sharedAudioCtx) {
+  if (!sharedDecodeCtx) {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    sharedAudioCtx = new AudioCtx()
+    sharedDecodeCtx = new AudioCtx()
   }
-  return sharedAudioCtx
+  return sharedDecodeCtx
 }
 
-async function extractPeaks(url: string, samples = 220): Promise<number[]> {
+async function extractPeaks(url: string, samples = 240): Promise<number[]> {
   const cached = peaksCache.get(url)
   if (cached) return cached
 
@@ -50,124 +50,25 @@ async function extractPeaks(url: string, samples = 220): Promise<number[]> {
   return normalized
 }
 
-function StemWaveform({
-  url,
-  hex,
-  progress,
-  duration,
-  silenced,
-  onSeek,
-}: {
-  url: string
-  hex: string
-  progress: number
-  duration: number
-  silenced: boolean
-  onSeek: (time: number) => void
-}) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const [peaks, setPeaks] = useState<number[] | null>(() => peaksCache.get(url) || null)
-  const [width, setWidth] = useState(400)
+function gainToDbLabel(gain: number): string {
+  if (gain <= 0.001) return "-inf"
+  const db = 20 * Math.log10(gain)
+  return `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`
+}
 
-  useEffect(() => {
-    let cancelled = false
-    if (peaksCache.has(url)) {
-      setPeaks(peaksCache.get(url) || null)
-      return
-    }
-    extractPeaks(url, 220)
-      .then((data) => {
-        if (!cancelled) setPeaks(data)
-      })
-      .catch(() => {
-        if (!cancelled) {
-          // Fallback fino si el navegador no logra decodificar
-          const fallback = Array.from({ length: 180 }, (_, i) =>
-            0.12 + 0.55 * Math.abs(Math.sin(i * 0.27) * Math.cos(i * 0.11))
-          )
-          setPeaks(fallback)
-        }
-      })
-    return () => { cancelled = true }
-  }, [url])
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00"
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  return `${m}:${s.toString().padStart(2, "0")}`
+}
 
-  useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-    const update = () => setWidth(Math.max(120, Math.floor(el.clientWidth)))
-    update()
-    const ro = new ResizeObserver(update)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [])
-
-  useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const height = 44
-    const dpr = window.devicePixelRatio || 1
-    canvas.width = width * dpr
-    canvas.height = height * dpr
-    const ctx = canvas.getContext("2d")
-    if (!ctx) return
-
-    ctx.scale(dpr, dpr)
-    ctx.clearRect(0, 0, width, height)
-
-    const midY = height / 2
-    // Linea central sutil
-    ctx.strokeStyle = "rgba(255,255,255,0.08)"
-    ctx.lineWidth = 1
-    ctx.beginPath()
-    ctx.moveTo(0, midY)
-    ctx.lineTo(width, midY)
-    ctx.stroke()
-
-    const data = peaks || Array.from({ length: 160 }, (_, i) => 0.08 + 0.12 * Math.abs(Math.sin(i * 0.25)))
-    const count = data.length
-    const step = width / count
-    const barW = Math.max(1, step - 1)
-    const playX = Math.max(0, Math.min(width, progress * width))
-
-    for (let i = 0; i < count; i++) {
-      const amp = Math.max(0.04, data[i])
-      const barH = amp * (height - 6)
-      const x = i * step
-      const y = midY - barH / 2
-      const isPlayed = x <= playX
-
-      ctx.fillStyle = hex
-      ctx.globalAlpha = silenced ? 0.2 : !peaks ? 0.25 : isPlayed ? 0.95 : 0.42
-      ctx.fillRect(x, y, barW, barH)
-    }
-
-    // Playhead vertical fino
-    if (progress > 0 && progress < 1) {
-      ctx.globalAlpha = 0.95
-      ctx.fillStyle = "#EDE9FE"
-      ctx.fillRect(playX - 0.75, 0, 1.5, height)
-    }
-    ctx.globalAlpha = 1
-  }, [peaks, width, progress, hex, silenced])
-
-  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!duration || !containerRef.current) return
-    const rect = containerRef.current.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    onSeek(ratio * duration)
-  }
-
-  return (
-    <div
-      ref={containerRef}
-      onClick={handleClick}
-      title="Clic para saltar a este punto"
-      className="flex-1 min-w-0 h-11 cursor-pointer flex items-center"
-    >
-      <canvas ref={canvasRef} className="w-full h-11 block" />
-    </div>
-  )
+function formatTimePrecise(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00.00"
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  const cs = Math.floor((sec % 1) * 100)
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`
 }
 
 function transposeKey(key: string | undefined, semitones: number): string | null {
@@ -177,13 +78,6 @@ function transposeKey(key: string | undefined, semitones: number): string | null
   const idx = cleanNotes.indexOf(root)
   if (idx === -1) return null
   return `${cleanNotes[(idx + semitones + 12) % 12]}${mode ? ` ${mode}` : ""}`
-}
-
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return "0:00"
-  const m = Math.floor(sec / 60)
-  const s = Math.floor(sec % 60)
-  return `${m}:${s.toString().padStart(2, "0")}`
 }
 
 function stemTheme(stem: string) {
@@ -206,15 +100,374 @@ function stemTheme(stem: string) {
   return { hex: "#818CF8", bar: "bg-indigo-400", tint: "from-indigo-500/12 via-indigo-500/[0.03] to-transparent", border: "border-indigo-400/25", label: "text-indigo-300" }
 }
 
+/* Perilla Rotatoria Interactiva (Paneo L<>R o Volumen Master) */
+function RotaryKnob({
+  value,
+  min,
+  max,
+  defaultValue,
+  accentHex,
+  label,
+  size = 34,
+  onChange,
+}: {
+  value: number
+  min: number
+  max: number
+  defaultValue: number
+  accentHex: string
+  label?: string
+  size?: number
+  onChange: (v: number) => void
+}) {
+  const dragRef = useRef<{ startY: number; startVal: number } | null>(null)
+  const norm = Math.max(0, Math.min(1, (value - min) / (max - min)))
+  const angle = -135 + norm * 270
+  const r = 14
+  const circ = 2 * Math.PI * r
+  const arcLen = circ * 0.75
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId)
+    dragRef.current = { startY: e.clientY, startVal: value }
+  }
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return
+    const dy = dragRef.current.startY - e.clientY
+    const next = Math.max(min, Math.min(max, dragRef.current.startVal + (dy / 110) * (max - min)))
+    onChange(Number(next.toFixed(2)))
+  }
+
+  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+      dragRef.current = null
+    }
+  }
+
+  return (
+    <div className="flex flex-col items-center select-none shrink-0">
+      <div
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onDoubleClick={() => onChange(defaultValue)}
+        title="Arrastra arriba/abajo · Doble clic para centrar"
+        style={{ width: size, height: size }}
+        className="relative cursor-ns-resize flex items-center justify-center"
+      >
+        <svg viewBox="0 0 36 36" className="w-full h-full overflow-visible">
+          <circle
+            cx="18"
+            cy="18"
+            r={r}
+            fill="none"
+            stroke="rgba(255,255,255,0.12)"
+            strokeWidth="2.4"
+            strokeDasharray={`${arcLen} ${circ}`}
+            strokeLinecap="round"
+            transform="rotate(135 18 18)"
+          />
+          <circle
+            cx="18"
+            cy="18"
+            r={r}
+            fill="none"
+            stroke={accentHex}
+            strokeWidth="2.4"
+            strokeDasharray={`${Math.max(0.5, arcLen * norm)} ${circ}`}
+            strokeLinecap="round"
+            transform="rotate(135 18 18)"
+            style={{ filter: `drop-shadow(0 0 4px ${accentHex})` }}
+          />
+          <circle cx="18" cy="18" r="10.2" fill="#14141B" stroke="rgba(255,255,255,0.14)" strokeWidth="1" />
+          <g transform={`rotate(${angle} 18 18)`}>
+            <line x1="18" y1="18" x2="18" y2="10" stroke={accentHex} strokeWidth="1.8" strokeLinecap="round" />
+          </g>
+        </svg>
+      </div>
+      {label && (
+        <span className="text-[9px] font-mono text-zinc-500 leading-none mt-0.5">{label}</span>
+      )}
+    </div>
+  )
+}
+
+/* Fader Vertical de Precisión en dB */
+function VerticalFader({
+  value,
+  accentHex,
+  onChange,
+}: {
+  value: number
+  accentHex: string
+  onChange: (v: number) => void
+}) {
+  const trackRef = useRef<HTMLDivElement | null>(null)
+  const dragging = useRef(false)
+  const maxGain = 1.25
+  const pct = Math.max(0, Math.min(1, value / maxGain))
+
+  const updateFromClientY = (clientY: number) => {
+    const el = trackRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const ratio = 1 - Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+    onChange(Number((ratio * maxGain).toFixed(2)))
+  }
+
+  return (
+    <div className="flex flex-col items-center select-none shrink-0 w-12">
+      <div className="flex items-center gap-1.5">
+        <div
+          ref={trackRef}
+          onPointerDown={(e) => {
+            dragging.current = true
+            e.currentTarget.setPointerCapture(e.pointerId)
+            updateFromClientY(e.clientY)
+          }}
+          onPointerMove={(e) => {
+            if (dragging.current) updateFromClientY(e.clientY)
+          }}
+          onPointerUp={(e) => {
+            dragging.current = false
+            e.currentTarget.releasePointerCapture(e.pointerId)
+          }}
+          onDoubleClick={() => onChange(1)}
+          title="Volumen en dB · Doble clic para 0.0 dB"
+          className="relative w-5 h-12 flex items-center justify-center cursor-ns-resize"
+        >
+          {/* Riel */}
+          <div className="w-[3px] h-full rounded-full bg-white/10 overflow-hidden relative">
+            <div
+              className="absolute bottom-0 left-0 right-0 rounded-full"
+              style={{ height: `${pct * 100}%`, backgroundColor: accentHex, opacity: 0.85 }}
+            />
+          </div>
+          {/* Cap metálico del fader */}
+          <div
+            className="absolute left-1/2 -translate-x-1/2 w-4 h-2.5 rounded-[3px] bg-gradient-to-b from-zinc-200 to-zinc-400 border border-white/60 shadow-md flex items-center justify-center pointer-events-none"
+            style={{ bottom: `calc(${pct * 100}% - 5px)`, boxShadow: `0 0 8px ${accentHex}66` }}
+          >
+            <span className="w-2.5 h-[1.5px] rounded-full" style={{ backgroundColor: accentHex }} />
+          </div>
+        </div>
+
+        {/* Marcas dB */}
+        <div className="flex flex-col justify-between h-11 text-[8px] font-mono text-zinc-500 leading-none">
+          <span>dB</span>
+          <span>0</span>
+          <span>-dB</span>
+        </div>
+      </div>
+
+      <span className="text-[9px] font-mono text-zinc-400 mt-0.5 whitespace-nowrap">
+        {gainToDbLabel(value)}
+      </span>
+    </div>
+  )
+}
+
+/* Vúmetro Estéreo Vertical LED */
+function VerticalVuMeter({ level, accentHex }: { level: number; accentHex: string }) {
+  const segments = 10
+  const litL = Math.round(Math.min(1, level) * segments)
+  const litR = Math.round(Math.min(1, level * 0.92) * segments)
+
+  const segColor = (idxFromBottom: number) => {
+    if (idxFromBottom >= 8) return "#FBBF24"
+    if (idxFromBottom >= 5) return "#38BDF8"
+    return accentHex
+  }
+
+  return (
+    <div className="flex items-center gap-[3px] h-12 py-0.5 shrink-0">
+      {[litL, litR].map((lit, col) => (
+        <div key={col} className="flex flex-col-reverse gap-[2px] h-full">
+          {Array.from({ length: segments }).map((_, i) => {
+            const on = i < lit
+            return (
+              <span
+                key={i}
+                className="w-1.5 flex-1 rounded-[1px] transition-opacity duration-75"
+                style={{
+                  backgroundColor: on ? segColor(i) : "rgba(255,255,255,0.08)",
+                  opacity: on ? 0.95 : 1,
+                }}
+              />
+            )
+          })}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/* Vúmetro Estéreo Horizontal Master (Dock Inferior) */
+function MasterVuMeter({ level }: { level: number }) {
+  const segments = 24
+  const litL = Math.round(Math.min(1, level) * segments)
+  const litR = Math.round(Math.min(1, level * 0.94) * segments)
+
+  const segColor = (i: number) => {
+    if (i >= 20) return "#FBBF24"
+    if (i >= 14) return "#22D3EE"
+    return "#A78BFA"
+  }
+
+  return (
+    <div className="hidden md:flex flex-col gap-1 shrink-0">
+      {[litL, litR].map((lit, row) => (
+        <div key={row} className="flex items-center gap-[2px]">
+          {Array.from({ length: segments }).map((_, i) => (
+            <span
+              key={i}
+              className="w-[3px] h-2 rounded-[1px]"
+              style={{
+                backgroundColor: i < lit ? segColor(i) : "rgba(255,255,255,0.1)",
+              }}
+            />
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/* Onda Real de Audio en Canvas Retina */
+function StemWaveform({
+  url,
+  hex,
+  progress,
+  duration,
+  silenced,
+  onSeek,
+}: {
+  url: string
+  hex: string
+  progress: number
+  duration: number
+  silenced: boolean
+  onSeek: (time: number) => void
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [peaks, setPeaks] = useState<number[] | null>(() => peaksCache.get(url) || null)
+  const [width, setWidth] = useState(500)
+
+  useEffect(() => {
+    let cancelled = false
+    if (peaksCache.has(url)) {
+      setPeaks(peaksCache.get(url) || null)
+      return
+    }
+    extractPeaks(url, 240)
+      .then((data) => {
+        if (!cancelled) setPeaks(data)
+      })
+      .catch(() => {
+        if (!cancelled) {
+          const fallback = Array.from({ length: 200 }, (_, i) =>
+            0.1 + 0.55 * Math.abs(Math.sin(i * 0.27) * Math.cos(i * 0.11))
+          )
+          setPeaks(fallback)
+        }
+      })
+    return () => { cancelled = true }
+  }, [url])
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const update = () => setWidth(Math.max(140, Math.floor(el.clientWidth)))
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const height = 56
+    const dpr = window.devicePixelRatio || 1
+    canvas.width = width * dpr
+    canvas.height = height * dpr
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+
+    ctx.scale(dpr, dpr)
+    ctx.clearRect(0, 0, width, height)
+
+    const midY = height / 2
+    ctx.strokeStyle = "rgba(255,255,255,0.08)"
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(0, midY)
+    ctx.lineTo(width, midY)
+    ctx.stroke()
+
+    const data = peaks || Array.from({ length: 180 }, (_, i) => 0.06 + 0.1 * Math.abs(Math.sin(i * 0.24)))
+    const count = data.length
+    const step = width / count
+    const barW = Math.max(1, step - 0.9)
+    const playX = Math.max(0, Math.min(width, progress * width))
+
+    for (let i = 0; i < count; i++) {
+      const amp = Math.max(0.03, data[i])
+      const barH = amp * (height - 8)
+      const x = i * step
+      const y = midY - barH / 2
+      const isPlayed = x <= playX
+
+      ctx.fillStyle = hex
+      ctx.globalAlpha = silenced ? 0.18 : !peaks ? 0.22 : isPlayed ? 0.95 : 0.45
+      ctx.fillRect(x, y, barW, barH)
+    }
+
+    ctx.globalAlpha = 1
+  }, [peaks, width, progress, hex, silenced])
+
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!duration || !containerRef.current) return
+    const rect = containerRef.current.getBoundingClientRect()
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    onSeek(ratio * duration)
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      onClick={handleClick}
+      title="Clic en la onda para saltar a ese segundo"
+      className="flex-1 min-w-0 h-14 cursor-pointer flex items-center relative"
+    >
+      <canvas ref={canvasRef} className="w-full h-14 block" />
+    </div>
+  )
+}
+
+interface TrackAudioGraph {
+  source: MediaElementAudioSourceNode
+  gain: GainNode
+  panner: StereoPannerNode
+  analyser: AnalyserNode
+}
+
 export function Mixer({ job }: { job: AudioJob }) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(job.duration_seconds || 0)
 
   const [volumes, setVolumes] = useState<Record<string, number>>({})
+  const [pans, setPans] = useState<Record<string, number>>({})
+  const [masterVol, setMasterVol] = useState(1)
   const [muted, setMuted] = useState<Record<string, boolean>>({})
   const [soloed, setSoloed] = useState<Record<string, boolean>>({})
   const [dryWet, setDryWet] = useState(100)
+  const [levels, setLevels] = useState<Record<string, number>>({})
+  const [masterLevel, setMasterLevel] = useState(0)
 
   const [loopA, setLoopA] = useState<number | null>(null)
   const [loopB, setLoopB] = useState<number | null>(null)
@@ -225,6 +478,10 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [zipping, setZipping] = useState(false)
 
   const audioRefs = useRef<Record<string, HTMLAudioElement>>({})
+  const graphRef = useRef<Record<string, TrackAudioGraph>>({})
+  const playCtxRef = useRef<AudioContext | null>(null)
+  const masterGainRef = useRef<GainNode | null>(null)
+  const masterAnalyserRef = useRef<AnalyserNode | null>(null)
   const metroCtxRef = useRef<AudioContext | null>(null)
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
@@ -241,14 +498,59 @@ export function Mixer({ job }: { job: AudioJob }) {
   const lyrics = (job.parameters?.lyrics as { start: number; end: number; text: string }[] | undefined) || []
   const vocalRange = job.parameters?.vocal_range as { min_note: string; max_note: string; suggestion: string } | undefined
 
+  const ensureAudioGraph = () => {
+    try {
+      if (!playCtxRef.current) {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+        const ctx = new AudioCtx()
+        const mGain = ctx.createGain()
+        const mAnalyser = ctx.createAnalyser()
+        mAnalyser.fftSize = 256
+        mGain.connect(mAnalyser)
+        mAnalyser.connect(ctx.destination)
+        playCtxRef.current = ctx
+        masterGainRef.current = mGain
+        masterAnalyserRef.current = mAnalyser
+      }
+      const ctx = playCtxRef.current
+      const mGain = masterGainRef.current
+      if (!ctx || !mGain) return
+
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {})
+      }
+
+      Object.entries(audioRefs.current).forEach(([stem, audioEl]) => {
+        if (!graphRef.current[stem]) {
+          const source = ctx.createMediaElementSource(audioEl)
+          const gain = ctx.createGain()
+          const panner = ctx.createStereoPanner()
+          const analyser = ctx.createAnalyser()
+          analyser.fftSize = 256
+          source.connect(gain)
+          gain.connect(panner)
+          panner.connect(analyser)
+          analyser.connect(mGain)
+          graphRef.current[stem] = { source, gain, panner, analyser }
+        }
+      })
+    } catch {
+      // Fallback silencioso a reproducción HTMLAudio estándar
+    }
+  }
+
   useEffect(() => {
     Object.values(audioRefs.current).forEach((a) => a.pause())
     audioRefs.current = {}
+    graphRef.current = {}
     setIsPlaying(false)
     setCurrentTime(0)
     setDuration(job.duration_seconds || 0)
     setMuted({})
     setSoloed({})
+    setPans({})
+    setLevels({})
+    setMasterLevel(0)
     setLoopA(null)
     setLoopB(null)
     setLoopActive(false)
@@ -264,12 +566,66 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   useEffect(() => {
     const anySolo = Object.values(soloed).some(Boolean)
+    if (masterGainRef.current) {
+      masterGainRef.current.gain.value = masterVol
+    }
     Object.entries(audioRefs.current).forEach(([stem, audio]) => {
       const isMutedBySolo = anySolo && !soloed[stem]
-      audio.muted = Boolean(muted[stem] || isMutedBySolo)
-      audio.volume = volumes[stem] ?? 1
+      const silenced = Boolean(muted[stem] || isMutedBySolo)
+      const trackVol = volumes[stem] ?? 1
+      const trackPan = pans[stem] ?? 0
+      audio.muted = silenced
+
+      const g = graphRef.current[stem]
+      if (g) {
+        g.gain.gain.value = silenced ? 0 : trackVol
+        g.panner.pan.value = trackPan
+        audio.volume = 1
+      } else {
+        audio.volume = Math.max(0, Math.min(1, trackVol * masterVol))
+      }
     })
-  }, [muted, soloed, volumes])
+  }, [muted, soloed, volumes, pans, masterVol])
+
+  useEffect(() => {
+    if (!isPlaying) {
+      setLevels({})
+      setMasterLevel(0)
+      return
+    }
+    let rafId = 0
+    const buf = new Uint8Array(128)
+
+    const tick = () => {
+      const nextLevels: Record<string, number> = {}
+      Object.entries(graphRef.current).forEach(([stem, g]) => {
+        g.analyser.getByteTimeDomainData(buf)
+        let sum = 0
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128
+          sum += v * v
+        }
+        const rms = Math.sqrt(sum / buf.length)
+        nextLevels[stem] = Math.min(1, rms * 3.2)
+      })
+      setLevels(nextLevels)
+
+      if (masterAnalyserRef.current) {
+        masterAnalyserRef.current.getByteTimeDomainData(buf)
+        let sum = 0
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128
+          sum += v * v
+        }
+        setMasterLevel(Math.min(1, Math.sqrt(sum / buf.length) * 3.2))
+      }
+
+      rafId = requestAnimationFrame(tick)
+    }
+
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
+  }, [isPlaying])
 
   useEffect(() => {
     if (!isPlaying) return
@@ -286,7 +642,7 @@ export function Mixer({ job }: { job: AudioJob }) {
       } else if (master.ended) {
         setIsPlaying(false)
       }
-    }, 60)
+    }, 50)
 
     return () => clearInterval(timer)
   }, [isPlaying, loopActive, loopA, loopB])
@@ -332,6 +688,8 @@ export function Mixer({ job }: { job: AudioJob }) {
     const audios = Object.values(audioRefs.current)
     if (!audios.length) return
 
+    ensureAudioGraph()
+
     if (isPlaying) {
       audios.forEach((a) => a.pause())
       setIsPlaying(false)
@@ -343,6 +701,15 @@ export function Mixer({ job }: { job: AudioJob }) {
       })
       setIsPlaying(true)
     }
+  }
+
+  const stopAll = () => {
+    Object.values(audioRefs.current).forEach((a) => {
+      a.pause()
+      a.currentTime = 0
+    })
+    setIsPlaying(false)
+    setCurrentTime(0)
   }
 
   useEffect(() => {
@@ -436,58 +803,47 @@ export function Mixer({ job }: { job: AudioJob }) {
   const anySolo = Object.values(soloed).some(Boolean)
 
   return (
-    <section className="glass-panel rounded-2xl p-5 space-y-5">
-      {/* Cabecera de Pista */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
-        <div className="min-w-0 space-y-1">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <Music className="w-4 h-4 text-violet-400 shrink-0" />
-            <h2 className="font-semibold text-base text-white truncate">{job.title}</h2>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-medium uppercase tracking-wide border ${
-                job.status === "completed"
-                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                  : job.status === "failed"
-                    ? "bg-red-500/15 text-red-300 border-red-500/30"
-                    : "bg-violet-500/15 text-violet-300 border-violet-500/30"
-              }`}
-            >
-              {job.status === "completed" ? "Separación Completa" : job.status}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-400">
-            {duration > 0 && <span className="font-mono text-zinc-300">{formatTime(duration)}</span>}
-            {stems.length > 0 && <span>· {stems.length} pistas</span>}
-            {job.detected_bpm && <span>· <strong className="text-zinc-200">{job.detected_bpm} BPM</strong></span>}
-            {job.detected_key && (
-              <span>
-                · <strong className="text-zinc-200">{job.detected_key}</strong>
-                {newKey && <span className="text-violet-300"> → {newKey}</span>}
-              </span>
-            )}
-            {vocalRange && (
-              <span className="text-amber-300">
-                · Rango: <strong>{vocalRange.min_note} – {vocalRange.max_note}</strong>
-              </span>
-            )}
-          </div>
+    <section className="glass-panel rounded-2xl p-5 space-y-4">
+      {/* Cabecera del Proyecto */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
+        <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
+          <Music className="w-4 h-4 text-violet-400 shrink-0" />
+          <h2 className="font-semibold text-sm sm:text-base text-white truncate max-w-[320px] sm:max-w-[420px]">
+            {job.title}
+          </h2>
+          <span className="text-xs text-zinc-400 font-mono">
+            {duration > 0 ? `· ${formatTime(duration)}` : ""}
+            {stems.length > 0 ? ` · ${stems.length} Stems` : ""}
+            {job.detected_bpm ? ` · ${job.detected_bpm} BPM` : ""}
+            {job.detected_key ? ` · ${job.detected_key}${newKey ? ` → ${newKey}` : ""}` : ""}
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+              job.status === "completed"
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                : job.status === "failed"
+                  ? "bg-red-500/15 text-red-300 border-red-500/30"
+                  : "bg-violet-500/15 text-violet-300 border-violet-500/30"
+            }`}
+          >
+            {job.status === "completed" ? "Separación Completa" : job.status}
+          </span>
         </div>
 
         {job.status === "completed" && (
           <div className="flex items-center gap-2 flex-wrap">
             {midiUrl && (
-              <a href={midiUrl} download={`${dawPrefix}.mid`} target="_blank" rel="noreferrer" className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 rounded-xl text-xs font-medium flex items-center gap-1.5 transition">
+              <a href={midiUrl} download={`${dawPrefix}.mid`} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition">
                 <FileAudio className="w-3.5 h-3.5" /> .MID
               </a>
             )}
             {srtUrl && (
-              <a href={srtUrl} download={`${dawPrefix}.srt`} target="_blank" rel="noreferrer" className="px-3 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 rounded-xl text-xs font-medium flex items-center gap-1.5 transition">
+              <a href={srtUrl} download={`${dawPrefix}.srt`} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition">
                 <Subtitles className="w-3.5 h-3.5" /> .SRT
               </a>
             )}
             {stems.length > 0 && (
-              <button onClick={handleBounceExport} disabled={exporting} className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 disabled:opacity-50 text-zinc-100 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer">
+              <button onClick={handleBounceExport} disabled={exporting} className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 disabled:opacity-50 text-zinc-100 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer">
                 {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Disc3 className="w-3.5 h-3.5 text-emerald-400" />}
                 {exporting ? "Renderizando..." : "Mezcla WAV"}
               </button>
@@ -530,7 +886,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           <div className="flex items-center gap-1.5 text-xs font-medium text-cyan-300">
             <AlignLeft className="w-3.5 h-3.5" /> Letra Sincronizada (clic para saltar)
           </div>
-          <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+          <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
             {lyrics.map((line, idx) => {
               const active = currentTime >= line.start && currentTime <= line.end
               return (
@@ -618,208 +974,263 @@ export function Mixer({ job }: { job: AudioJob }) {
             </div>
           )}
 
-          {/* Regla de Tiempo + Línea de Progreso */}
-          <div className="space-y-2 px-1">
-            <div className="flex items-center justify-between text-[10px] font-mono text-zinc-500">
-              <span>0:00</span>
-              <span>{formatTime(duration * 0.25)}</span>
-              <span className="px-2 py-0.5 rounded bg-violet-600/80 text-white font-semibold shadow-sm shadow-violet-500/50">
-                {formatTime(currentTime)}
-              </span>
-              <span>{formatTime(duration * 0.75)}</span>
-              <span>{formatTime(duration)}</span>
-            </div>
-            <div className="relative h-2 w-full bg-white/[0.06] rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-violet-500 via-fuchsia-400 to-cyan-400 transition-all duration-75"
-                style={{ width: `${progressPct}%` }}
-              />
-              <input
-                type="range"
-                min={0}
-                max={duration || 100}
-                step={0.1}
-                value={currentTime}
-                onChange={(e) => seekAll(Number(e.target.value))}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-              />
-            </div>
-          </div>
-
-          {/* Canales Multipista con Onda Real en Canvas + Descarga Individual */}
-          <div className="space-y-2.5">
-            {stems.map(([stem, url], index) => {
-              const isMuted = Boolean(muted[stem])
-              const isSolo = Boolean(soloed[stem])
-              const silenced = isMuted || (anySolo && !isSolo)
-              const vol = volumes[stem] ?? 1
-              const theme = stemTheme(stem)
-              const trackNum = String(index + 1).padStart(2, "0")
-
-              return (
+          {/* Área de Consola con Regla Alineada y Playhead Continuo */}
+          <div className="relative space-y-2.5">
+            {/* Regla de Tiempo (alineada sobre la columna de ondas) */}
+            <div className="hidden md:flex items-end gap-3 px-3.5 pb-1 border-b border-white/[0.06]">
+              <div className="w-[270px] shrink-0 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                Canales · Pan · dB · VU
+              </div>
+              <div className="relative flex-1 h-5 flex items-end justify-between text-[10px] font-mono text-zinc-500 select-none">
+                {[0, 0.2, 0.4, 0.6, 0.8, 1].map((frac) => (
+                  <div key={frac} className="flex flex-col items-center">
+                    <span>{formatTime(duration * frac)}</span>
+                    <span className="w-px h-1.5 bg-white/15 mt-0.5" />
+                  </div>
+                ))}
+                {/* Cápsula flotante del Playhead */}
                 <div
-                  key={stem}
-                  className={`relative rounded-xl border ${theme.border} bg-gradient-to-r ${theme.tint} px-3.5 py-2.5 transition overflow-hidden ${
-                    silenced ? "opacity-45" : "opacity-100"
-                  }`}
+                  className="absolute -top-0.5 -translate-x-1/2 px-1.5 py-0.5 rounded bg-violet-600 text-[9px] font-mono font-semibold text-white shadow-[0_0_12px_rgba(139,92,246,0.9)] pointer-events-none z-20"
+                  style={{ left: `${progressPct}%` }}
                 >
-                  <audio
-                    ref={(el) => { if (el) audioRefs.current[stem] = el }}
-                    src={url}
-                    crossOrigin="anonymous"
-                    preload="auto"
-                    onLoadedMetadata={(e) => {
-                      const d = e.currentTarget.duration
-                      if (d && Number.isFinite(d) && d > duration) setDuration(d)
-                    }}
+                  {formatTimePrecise(currentTime)}
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={duration || 100}
+                  step={0.1}
+                  value={currentTime}
+                  onChange={(e) => seekAll(Number(e.target.value))}
+                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-30"
+                />
+              </div>
+            </div>
+
+            {/* Pistas + Línea Vertical Continua del Playhead */}
+            <div className="relative space-y-2">
+              {/* Línea Playhead Continua sobre todas las ondas (desktop) */}
+              <div className="hidden md:flex pointer-events-none absolute inset-y-0 left-0 right-0 px-3.5 gap-3 z-10">
+                <div className="w-[270px] shrink-0" />
+                <div className="relative flex-1">
+                  <div
+                    className="absolute top-0 bottom-0 w-[1.5px] bg-violet-400 shadow-[0_0_10px_rgba(167,139,250,0.95)]"
+                    style={{ left: `${progressPct}%` }}
                   />
+                </div>
+              </div>
 
-                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-3">
-                    {/* Identificador y Controles S / M / Descarga Individual */}
-                    <div className="flex items-center gap-2.5 w-36 shrink-0">
-                      <span className={`w-1 h-9 rounded-full shrink-0 ${theme.bar}`} />
-                      <div className="space-y-1.5 min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] font-mono text-zinc-500">{trackNum}</span>
-                          <span className={`text-xs font-semibold uppercase tracking-wide truncate ${theme.label}`}>
-                            {stem.replace(/_/g, " ")}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            onClick={() => setSoloed((p) => ({ ...p, [stem]: !p[stem] }))}
-                            title="Solo"
-                            className={`w-6 h-6 rounded-md text-[10px] font-bold flex items-center justify-center border cursor-pointer transition ${
-                              isSolo
-                                ? "border-violet-400 bg-violet-500/30 text-white shadow-[0_0_10px_rgba(139,92,246,0.6)]"
-                                : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
-                            }`}
-                          >
-                            S
-                          </button>
-                          <button
-                            onClick={() => setMuted((p) => ({ ...p, [stem]: !p[stem] }))}
-                            title="Mutear"
-                            className={`w-6 h-6 rounded-md text-[10px] font-bold flex items-center justify-center border cursor-pointer transition ${
-                              isMuted
-                                ? "border-red-500/70 bg-red-500/25 text-red-300"
-                                : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
-                            }`}
-                          >
-                            M
-                          </button>
-                          <a
-                            href={url}
-                            download={`${dawPrefix}_${stem}.flac`}
-                            target="_blank"
-                            rel="noreferrer"
-                            title={`Descargar solo ${stem}.flac`}
-                            className="w-6 h-6 rounded-md border border-white/10 bg-black/40 hover:border-violet-400/60 hover:bg-violet-500/20 text-zinc-300 hover:text-white flex items-center justify-center transition"
-                          >
-                            <Download className="w-3 h-3" />
-                          </a>
-                        </div>
-                      </div>
-                    </div>
+              {stems.map(([stem, url], index) => {
+                const isMuted = Boolean(muted[stem])
+                const isSolo = Boolean(soloed[stem])
+                const silenced = isMuted || (anySolo && !isSolo)
+                const vol = volumes[stem] ?? 1
+                const pan = pans[stem] ?? 0
+                const theme = stemTheme(stem)
+                const trackNum = String(index + 1).padStart(2, "0")
+                const panLabel = Math.abs(pan) < 0.05 ? "L <> R" : pan < 0 ? `L ${Math.round(-pan * 100)}` : `R ${Math.round(pan * 100)}`
 
-                    {/* Onda Real de Audio (Canvas Retina) */}
-                    <StemWaveform
-                      url={url}
-                      hex={theme.hex}
-                      progress={progressRatio}
-                      duration={duration}
-                      silenced={silenced}
-                      onSeek={seekAll}
+                return (
+                  <div
+                    key={stem}
+                    className={`relative rounded-xl border ${theme.border} bg-gradient-to-r ${theme.tint} px-3.5 py-2.5 transition overflow-hidden ${
+                      silenced ? "opacity-45" : "opacity-100"
+                    }`}
+                  >
+                    <audio
+                      ref={(el) => { if (el) audioRefs.current[stem] = el }}
+                      src={url}
+                      crossOrigin="anonymous"
+                      preload="auto"
+                      onLoadedMetadata={(e) => {
+                        const d = e.currentTarget.duration
+                        if (d && Number.isFinite(d) && d > duration) setDuration(d)
+                      }}
                     />
 
-                    {/* Control de Volumen */}
-                    <div className="flex items-center gap-2 w-full sm:w-32 shrink-0">
-                      {isMuted ? (
-                        <VolumeX className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
-                      ) : (
-                        <Volume2 className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-                      )}
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        value={vol}
-                        onChange={(e) => setVolumes((p) => ({ ...p, [stem]: Number(e.target.value) }))}
-                        className="flex-1 min-w-0 auralis-slider"
+                    <div className="flex flex-col md:flex-row md:items-center gap-3">
+                      {/* Bloque Izquierdo de Controles de Estudio (Exacto a la Maqueta) */}
+                      <div className="flex items-center justify-between md:justify-start gap-3 md:w-[270px] shrink-0">
+                        {/* Barra lateral + Nombre + S / M / Descarga */}
+                        <div className="flex items-center gap-2.5 min-w-[126px]">
+                          <span className={`w-1 h-12 rounded-full shrink-0 ${theme.bar}`} />
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-mono text-zinc-500">{trackNum} |</span>
+                              <span className={`text-[11px] font-semibold uppercase tracking-wide truncate ${theme.label}`}>
+                                {stem.replace(/_/g, " ")}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                onClick={() => setSoloed((p) => ({ ...p, [stem]: !p[stem] }))}
+                                title="Solo"
+                                className={`w-6 h-6 rounded-md text-[10px] font-bold flex items-center justify-center border cursor-pointer transition ${
+                                  isSolo
+                                    ? "border-violet-400 bg-violet-500/35 text-white shadow-[0_0_10px_rgba(139,92,246,0.7)]"
+                                    : "border-white/12 bg-black/45 text-zinc-400 hover:text-white"
+                                }`}
+                              >
+                                S
+                              </button>
+                              <button
+                                onClick={() => setMuted((p) => ({ ...p, [stem]: !p[stem] }))}
+                                title="Mutear"
+                                className={`w-6 h-6 rounded-md text-[10px] font-bold flex items-center justify-center border cursor-pointer transition ${
+                                  isMuted
+                                    ? "border-red-500/70 bg-red-500/25 text-red-300"
+                                    : "border-white/12 bg-black/45 text-zinc-400 hover:text-white"
+                                }`}
+                              >
+                                M
+                              </button>
+                              <a
+                                href={url}
+                                download={`${dawPrefix}_${stem}.flac`}
+                                target="_blank"
+                                rel="noreferrer"
+                                title={`Descargar solo ${stem}.flac`}
+                                className="w-6 h-6 rounded-md border border-white/12 bg-black/45 hover:border-violet-400/60 hover:bg-violet-500/20 text-zinc-300 hover:text-white flex items-center justify-center transition"
+                              >
+                                <Download className="w-3 h-3" />
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Perilla de Paneo L <> R */}
+                        <RotaryKnob
+                          value={pan}
+                          min={-1}
+                          max={1}
+                          defaultValue={0}
+                          accentHex={theme.hex}
+                          label={panLabel}
+                          size={34}
+                          onChange={(val) => setPans((p) => ({ ...p, [stem]: val }))}
+                        />
+
+                        {/* Fader Vertical en dB */}
+                        <VerticalFader
+                          value={vol}
+                          accentHex={theme.hex}
+                          onChange={(val) => setVolumes((p) => ({ ...p, [stem]: val }))}
+                        />
+
+                        {/* Vúmetro Estéreo Vertical LED */}
+                        <VerticalVuMeter
+                          level={silenced ? 0 : levels[stem] || 0}
+                          accentHex={theme.hex}
+                        />
+                      </div>
+
+                      {/* Bloque Derecho: Onda Real Full-Width */}
+                      <StemWaveform
+                        url={url}
+                        hex={theme.hex}
+                        progress={progressRatio}
+                        duration={duration}
+                        silenced={silenced}
+                        onSeek={seekAll}
                       />
-                      <span className="text-[10px] font-mono text-zinc-400 w-8 text-right shrink-0">
-                        {Math.round(vol * 100)}%
-                      </span>
                     </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
           </div>
 
-          {/* Dock Inferior de Transporte + Exportar ZIP */}
-          <div className="glass-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <button onClick={() => seekAll(0)} title="Reiniciar" className="p-2 text-zinc-400 hover:text-white bg-black/40 hover:bg-white/10 rounded-lg cursor-pointer transition"><RotateCcw className="w-3.5 h-3.5" /></button>
-              <button onClick={() => seekAll(currentTime - 5)} title="-5s" className="p-2 text-zinc-400 hover:text-white bg-black/40 hover:bg-white/10 rounded-lg cursor-pointer transition"><SkipBack className="w-3.5 h-3.5" /></button>
+          {/* Dock Inferior de Transporte + Master VU + Perilla Master + Exportar ZIP */}
+          <div className="glass-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+            {/* Izquierda: Tiempo + Nombre */}
+            <div className="min-w-[140px]">
+              <div className="flex items-center gap-2 font-mono text-xs text-white">
+                <span>{formatTime(currentTime)}</span>
+                <span className="text-zinc-500">/ {formatTime(duration)}</span>
+              </div>
+              <div className="text-[11px] text-zinc-400 truncate max-w-[180px] mt-0.5">
+                {job.title}
+              </div>
+            </div>
+
+            {/* Centro: Transporte + Loop A-B + Click */}
+            <div className="flex items-center gap-2 flex-wrap justify-center">
+              <button onClick={() => seekAll(currentTime - 5)} title="-5s" className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer transition">
+                <SkipBack className="w-4 h-4" />
+              </button>
               <button
                 onClick={togglePlayAll}
                 className="w-10 h-10 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white flex items-center justify-center cursor-pointer transition glow-violet"
               >
                 {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
               </button>
-              <button onClick={() => seekAll(currentTime + 5)} title="+5s" className="p-2 text-zinc-400 hover:text-white bg-black/40 hover:bg-white/10 rounded-lg cursor-pointer transition"><SkipForward className="w-3.5 h-3.5" /></button>
-
+              <button onClick={stopAll} title="Detener y volver al inicio" className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer transition">
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+              <button
+                onClick={() => {
+                  if (loopA === null) { setLoopA(currentTime); return }
+                  if (loopB === null) { setLoopB(currentTime); setLoopActive(true); return }
+                  setLoopActive(!loopActive)
+                }}
+                onDoubleClick={() => { setLoopA(null); setLoopB(null); setLoopActive(false) }}
+                title="Loop A-B (1er clic marca A, 2do marca B, doble clic limpia)"
+                className={`p-2 rounded-lg cursor-pointer transition ${
+                  loopActive ? "text-emerald-300 bg-emerald-500/15" : loopA !== null ? "text-violet-300 bg-violet-500/15" : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
+                }`}
+              >
+                <Repeat className="w-4 h-4" />
+              </button>
+              <button onClick={() => seekAll(currentTime + 5)} title="+5s" className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer transition">
+                <SkipForward className="w-4 h-4" />
+              </button>
               {job.detected_bpm && (
                 <button
                   onClick={() => setMetronomeOn(!metronomeOn)}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1 cursor-pointer transition ${
+                  title="Metrónomo / Click"
+                  className={`px-2 py-1 rounded-lg border text-[11px] flex items-center gap-1 cursor-pointer transition ${
                     metronomeOn ? "border-amber-400/60 bg-amber-500/20 text-amber-200" : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
                   }`}
                 >
-                  <Bell className="w-3.5 h-3.5" /> Click
+                  <Bell className="w-3 h-3" /> Click
                 </button>
               )}
             </div>
 
-            {/* Loop A-B */}
-            <div className="flex items-center gap-1.5 text-[11px]">
-              <button onClick={() => setLoopA(currentTime)} className={`px-2 py-1 rounded-lg border cursor-pointer transition ${loopA !== null ? "border-violet-400/60 text-violet-200 bg-violet-500/15" : "border-white/10 bg-black/40 text-zinc-400"}`}>
-                A {loopA !== null ? formatTime(loopA) : ""}
-              </button>
-              <button onClick={() => setLoopB(currentTime)} className={`px-2 py-1 rounded-lg border cursor-pointer transition ${loopB !== null ? "border-violet-400/60 text-violet-200 bg-violet-500/15" : "border-white/10 bg-black/40 text-zinc-400"}`}>
-                B {loopB !== null ? formatTime(loopB) : ""}
-              </button>
-              <button onClick={() => setLoopActive(!loopActive)} disabled={loopA === null || loopB === null} className={`p-1.5 rounded-lg border disabled:opacity-35 cursor-pointer transition ${loopActive ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-300" : "border-white/10 bg-black/40 text-zinc-400"}`}>
-                <Repeat className="w-3.5 h-3.5" />
-              </button>
-              {(loopA !== null || loopB !== null) && (
-                <button onClick={() => { setLoopA(null); setLoopB(null); setLoopActive(false) }} className="text-zinc-500 hover:text-zinc-300 px-1 cursor-pointer">
-                  ×
+            {/* Derecha: Master VU + Master Knob + Exportar Stems ZIP */}
+            <div className="flex items-center gap-3">
+              <MasterVuMeter level={masterLevel} />
+              <div className="flex items-center gap-1.5">
+                <Volume2 className="w-3.5 h-3.5 text-zinc-400" />
+                <RotaryKnob
+                  value={masterVol}
+                  min={0}
+                  max={1.25}
+                  defaultValue={1}
+                  accentHex="#A78BFA"
+                  size={30}
+                  onChange={setMasterVol}
+                />
+              </div>
+              {stems.length > 1 && (
+                <button
+                  onClick={handleZipDownload}
+                  disabled={zipping}
+                  className="px-4 py-2 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer transition glow-violet"
+                >
+                  {zipping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                  {zipping ? "Comprimiendo..." : "Exportar Stems (ZIP)"}
                 </button>
               )}
             </div>
-
-            {/* Exportar Stems ZIP */}
-            {stems.length > 1 && (
-              <button
-                onClick={handleZipDownload}
-                disabled={zipping}
-                className="px-4 py-2 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer transition glow-violet"
-              >
-                {zipping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
-                {zipping ? "Comprimiendo..." : "Exportar Stems (ZIP)"}
-              </button>
-            )}
           </div>
 
-          <div className="flex items-center justify-between text-[10px] text-zinc-500 px-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500 px-1">
             <span className="flex items-center gap-1.5">
               <Keyboard className="w-3 h-3" />
-              Atajos: Espacio (Play/Pausa) · ← / → (±5s) · L (Loop A-B)
+              Espacio: Play/Pausa · ← / →: ±5s · Doble clic en perillas/faders para resetear
             </span>
-            <span>Clic en cualquier onda para saltar · ↓ descarga individual</span>
+            <span>Clic en cualquier onda para saltar · ↓ descarga pista individual</span>
           </div>
         </div>
       )}
