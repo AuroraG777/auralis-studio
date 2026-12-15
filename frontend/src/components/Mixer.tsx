@@ -926,6 +926,19 @@ export function Mixer({ job }: { job: AudioJob }) {
               <RotateCcw className="w-3 h-3" /> Reset
             </button>
           </div>
+
+          {liveSemitones !== 0 && (
+            <div className="md:col-span-12 rounded-lg border border-violet-400/25 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>Vista previa en vivo ({liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st{newKey ? ` · ${newKey}` : ""}):</strong>{" "}
+                el cambio de tono en tiempo real sirve como referencia rápida y puede sonar algo artificial. Si este es el tono que quieres, vuelve a procesar la canción arriba marcando{" "}
+                <span className="font-mono font-semibold text-white">
+                  {liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st
+                </span>{" "}
+                para renderizarla con la mejor calidad de estudio.
+              </span>
+            </div>
+          )}
         </div>
       )}
 
