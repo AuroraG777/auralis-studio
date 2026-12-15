@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
 import {
-  Upload, Loader2, Sliders, Mic2, Layers, Video, Radio,
-  Sparkles, Users, BookmarkPlus, Trash2, GitMerge, ListMusic, Link2, Download,
+  Upload, Loader2, Sliders, Sparkles, Users,
+  BookmarkPlus, Trash2, GitMerge, ListMusic, Link2, Download,
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import type { AudioModule } from '../types/audio'
 
 interface UploadPanelProps {
+  module: AudioModule
+  onModuleChange: (m: AudioModule) => void
   onProcess: (
     file: File,
     module: AudioModule,
@@ -25,18 +27,18 @@ interface CustomPreset {
   config: Record<string, any>
 }
 
-const MODULES = [
-  { id: 'vocal_lab' as AudioModule, label: 'Vocal Lab', desc: 'Cantantes, Coros y Align', icon: Mic2 },
-  { id: 'studio_stems' as AudioModule, label: 'Estudio & Prod', desc: 'Stems, Batería, MIDI y Loops', icon: Layers },
-  { id: 'post_prod' as AudioModule, label: 'Postprod & Video', desc: 'Ruido, Auto-Cut y .SRT', icon: Video },
-  { id: 'master_broadcast' as AudioModule, label: 'Master & Broadcast', desc: 'LUFS, Match EQ y Setlist', icon: Radio },
-]
+const MODULE_LABELS: Record<AudioModule, string> = {
+  vocal_lab: 'Vocal Lab',
+  studio_stems: 'Estudio & Prod',
+  post_prod: 'Postprod & Video',
+  master_broadcast: 'Master & Broadcast',
+}
 
 const YT_QUALITIES = [
-  { id: 'wav', label: 'WAV 24-bit (Máxima Calidad)', desc: 'Sin recomprimir, ideal para separar stems' },
-  { id: 'm4a', label: 'M4A / AAC 256 kbps', desc: 'Calidad Apple Music, liviano y limpio' },
-  { id: 'mp3_320', label: 'MP3 320 kbps', desc: 'Estándar universal alta calidad' },
-  { id: 'mp3_128', label: 'MP3 128 kbps', desc: 'Rápido y liviano para ensayos' },
+  { id: 'wav', label: 'WAV 24-bit', desc: 'Máxima calidad para stems' },
+  { id: 'm4a', label: 'M4A 256k', desc: 'Liviano y limpio' },
+  { id: 'mp3_320', label: 'MP3 320k', desc: 'Alta calidad universal' },
+  { id: 'mp3_128', label: 'MP3 128k', desc: 'Rápido para ensayos' },
 ]
 
 const HARMONY_OPTIONS = [
@@ -50,15 +52,57 @@ const HARMONY_OPTIONS = [
 ]
 
 const MASTER_PRESETS = [
-  { label: 'Spotify / YouTube', lufs: -14, tp: -1.0 },
-  { label: 'Podcasts / Apple', lufs: -16, tp: -1.0 },
+  { label: 'Spotify / YT', lufs: -14, tp: -1.0 },
+  { label: 'Podcasts', lufs: -16, tp: -1.0 },
   { label: 'TV / Cine', lufs: -23, tp: -2.0 },
-  { label: 'Club / Potente', lufs: -9, tp: -1.0 },
+  { label: 'Club / Loud', lufs: -9, tp: -1.0 },
 ]
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
 
-export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPanelProps) {
+function ToggleRow({
+  label,
+  sub,
+  checked,
+  onChange,
+}: {
+  label: string
+  sub?: string
+  checked: boolean
+  onChange: (v: boolean) => void
+}) {
+  return (
+    <label className="flex items-center justify-between gap-3 py-1 cursor-pointer group">
+      <div className="min-w-0">
+        <div className="text-xs text-zinc-200 group-hover:text-white transition leading-snug">{label}</div>
+        {sub && <div className="text-[10px] text-zinc-500 leading-tight">{sub}</div>}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        onClick={() => onChange(!checked)}
+        className={`relative w-9 h-5 rounded-full transition-colors shrink-0 cursor-pointer ${
+          checked ? 'bg-violet-600 shadow-[0_0_12px_rgba(139,92,246,0.7)]' : 'bg-zinc-800 border border-white/10'
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
+            checked ? 'translate-x-4' : 'translate-x-0'
+          }`}
+        />
+      </button>
+    </label>
+  )
+}
+
+export function UploadPanel({
+  module,
+  onModuleChange,
+  onProcess,
+  onUrlJobCreated,
+  uploading,
+}: UploadPanelProps) {
   const [sourceMode, setSourceMode] = useState<'file' | 'youtube'>('file')
   const [youtubeUrl, setYoutubeUrl] = useState('')
   const [ytQuality, setYtQuality] = useState('wav')
@@ -67,7 +111,6 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
   const [file, setFile] = useState<File | null>(null)
   const [referenceFile, setReferenceFile] = useState<File | null>(null)
   const [extraFiles, setExtraFiles] = useState<File[]>([])
-  const [module, setModule] = useState<AudioModule>('vocal_lab')
 
   // Vocal Lab
   const [vocalMode, setVocalMode] = useState<'stems' | 'harmonies' | 'lead_backing' | 'demo_clean' | 'vocal_align'>('stems')
@@ -81,7 +124,7 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
   const [useBsRoformer, setUseBsRoformer] = useState(false)
 
   // Estudio & Prod
-  const [stemMode, setStemMode] = useState<'4_stems' | '6_stems'>('4_stems')
+  const [stemMode, setStemMode] = useState<'4_stems' | '6_stems'>('6_stems')
   const [splitDrums, setSplitDrums] = useState(false)
   const [exportMidi, setExportMidi] = useState(false)
   const [extendLoop, setExtendLoop] = useState(false)
@@ -128,7 +171,7 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
   }
 
   const applyPreset = (p: CustomPreset) => {
-    setModule(p.module)
+    onModuleChange(p.module)
     const c = p.config
     if (c.vocalMode) setVocalMode(c.vocalMode)
     if (c.harmonies) setHarmonies(c.harmonies)
@@ -257,16 +300,29 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
   const isBusy = uploading || submittingUrl
 
   return (
-    <section className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-5">
-      {/* Presets */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <section className="glass-panel rounded-2xl p-5 space-y-5">
+      {/* Encabezado Entrada de Audio + Guardar Preset */}
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+          Entrada de Audio
+        </h2>
+        <button
+          type="button"
+          onClick={saveCurrentPreset}
+          className="text-[11px] text-violet-300 hover:text-violet-200 flex items-center gap-1 cursor-pointer transition"
+        >
+          <BookmarkPlus className="w-3.5 h-3.5" /> Guardar Preset
+        </button>
+      </div>
+
+      {presets.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
           {presets.map((p) => (
-            <div key={p.id} className="flex items-center bg-zinc-950 border border-zinc-800 rounded-lg overflow-hidden">
+            <div key={p.id} className="flex items-center bg-black/40 border border-white/10 rounded-lg overflow-hidden">
               <button
                 type="button"
                 onClick={() => applyPreset(p)}
-                className="px-2.5 py-1 text-[11px] text-zinc-300 hover:text-white hover:bg-zinc-800 cursor-pointer"
+                className="px-2.5 py-1 text-[11px] text-zinc-300 hover:text-white hover:bg-white/[0.06] cursor-pointer"
               >
                 {p.name}
               </button>
@@ -280,114 +336,166 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
             </div>
           ))}
         </div>
+      )}
+
+      {/* Selector Archivo vs YouTube */}
+      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-black/45 border border-white/[0.07]">
         <button
           type="button"
-          onClick={saveCurrentPreset}
-          className="text-[11px] text-violet-400 hover:text-violet-300 flex items-center gap-1 cursor-pointer"
+          onClick={() => setSourceMode('file')}
+          className={`py-1.5 px-2.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            sourceMode === 'file'
+              ? 'bg-violet-500/20 text-violet-200 border border-violet-400/40'
+              : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+          }`}
         >
-          <BookmarkPlus className="w-3.5 h-3.5" /> Guardar Preset actual
+          <Upload className="w-3.5 h-3.5" /> Archivo Local
+        </button>
+        <button
+          type="button"
+          onClick={() => setSourceMode('youtube')}
+          className={`py-1.5 px-2.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            sourceMode === 'youtube'
+              ? 'bg-violet-500/20 text-violet-200 border border-violet-400/40'
+              : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+          }`}
+        >
+          <Link2 className="w-3.5 h-3.5" /> YouTube URL
         </button>
       </div>
 
-      {/* 4 Pilares */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        {MODULES.map((m) => {
-          const Icon = m.icon
-          const active = module === m.id
-          return (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => setModule(m.id)}
-              className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                active ? 'border-violet-500 bg-violet-500/10' : 'border-zinc-800 bg-zinc-950 hover:border-zinc-700'
-              }`}
-            >
-              <div className="flex items-center gap-2 mb-1">
-                <Icon className={`w-4 h-4 ${active ? 'text-violet-400' : 'text-zinc-400'}`} />
-                <span className="text-sm font-medium text-white">{m.label}</span>
-              </div>
-              <div className="text-[11px] text-zinc-400 leading-tight">{m.desc}</div>
-            </button>
-          )
-        })}
-      </div>
-
-      {/* VOCAL LAB */}
-      {module === 'vocal_lab' && (
-        <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            <button
-              type="button"
-              onClick={() => setVocalMode('stems')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                vocalMode === 'stems' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              Acapella & Karaoke
-            </button>
-            <button
-              type="button"
-              onClick={() => setVocalMode('lead_backing')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                vocalMode === 'lead_backing' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              Lead vs Coros
-            </button>
-            <button
-              type="button"
-              onClick={() => setVocalMode('harmonies')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                vocalMode === 'harmonies' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              <Users className="w-3.5 h-3.5" /> Armonías
-            </button>
-            <button
-              type="button"
-              onClick={() => setVocalMode('demo_clean')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                vocalMode === 'demo_clean' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" /> Demo Celular
-            </button>
-            <button
-              type="button"
-              onClick={() => setVocalMode('vocal_align')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                vocalMode === 'vocal_align' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              <GitMerge className="w-3.5 h-3.5" /> Vocal Align
-            </button>
-          </div>
-
-          {vocalMode === 'harmonies' && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {HARMONY_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => toggleHarmony(opt.id)}
-                  className={`px-2.5 py-1.5 rounded-lg border text-left text-xs cursor-pointer ${
-                    harmonies.includes(opt.id) ? 'border-violet-500 bg-violet-500/15 text-violet-200' : 'border-zinc-800 text-zinc-400'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+      {/* Zona de Carga */}
+      {sourceMode === 'file' ? (
+        <div className="space-y-2.5">
+          <label className="group relative flex flex-col items-center justify-center gap-2 px-4 py-6 rounded-xl border border-dashed border-violet-400/35 hover:border-violet-400/75 bg-violet-500/[0.04] hover:bg-violet-500/[0.08] cursor-pointer text-center transition">
+            <div className="p-2.5 rounded-xl bg-violet-500/15 text-violet-300 group-hover:scale-105 transition">
+              <Upload className="w-4 h-4" />
             </div>
-          )}
+            <div className="text-xs font-medium text-zinc-200 truncate max-w-full px-2">
+              {file
+                ? isSetlist && extraFiles.length > 0
+                  ? `${file.name} (+${extraFiles.length} temas más)`
+                  : file.name
+                : isSetlist
+                  ? 'Seleccionar múltiples canciones (Setlist)'
+                  : module === 'vocal_lab' && vocalMode === 'vocal_align'
+                    ? '1. Subir Voz Secundaria / Coro'
+                    : module === 'post_prod'
+                      ? 'Arrastra o elige Audio / Video'
+                      : 'Arrastra tu audio aquí o selecciona un archivo'}
+            </div>
+            <div className="text-[10px] text-zinc-500">
+              {module === 'post_prod' ? 'WAV, MP3, MP4, MOV' : 'Soporta WAV, MP3, FLAC, M4A'}
+            </div>
+            <input
+              type="file"
+              multiple={isSetlist}
+              accept={module === 'post_prod' ? 'audio/*,video/mp4,video/quicktime,.mp4,.mov' : 'audio/*'}
+              className="hidden"
+              onChange={(e) => {
+                const files = Array.from(e.target.files || [])
+                setFile(files[0] || null)
+                setExtraFiles(files.slice(1))
+              }}
+            />
+          </label>
 
-          {(vocalMode === 'stems' || vocalMode === 'harmonies') && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {needsReference && (
+            <label className="w-full flex items-center justify-center gap-2 px-3 py-2.5 border border-dashed border-amber-500/45 hover:border-amber-400 bg-amber-500/5 rounded-xl cursor-pointer text-xs text-amber-200 transition">
+              <Upload className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="truncate">
+                {referenceFile
+                  ? `Referencia: ${referenceFile.name}`
+                  : module === 'vocal_lab'
+                    ? '2. Subir Voz Guía'
+                    : '2. Subir Canción de Referencia'}
+              </span>
+              <input
+                type="file"
+                accept="audio/*"
+                className="hidden"
+                onChange={(e) => setReferenceFile(e.target.files?.[0] || null)}
+              />
+            </label>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <input
+            type="url"
+            value={youtubeUrl}
+            onChange={(e) => setYoutubeUrl(e.target.value)}
+            placeholder="Pegar enlace de YouTube..."
+            className="w-full bg-black/45 border border-white/10 focus:border-violet-500/70 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 outline-none transition"
+          />
+          <div className="grid grid-cols-2 gap-1.5">
+            {YT_QUALITIES.map((q) => (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => setYtQuality(q.id)}
+                className={`p-2 rounded-lg border text-left cursor-pointer transition ${
+                  ytQuality === q.id
+                    ? 'border-violet-500/60 bg-violet-500/15'
+                    : 'border-white/[0.07] bg-black/30 hover:border-white/15'
+                }`}
+              >
+                <div className="text-[11px] font-medium text-white">{q.label}</div>
+                <div className="text-[10px] text-zinc-500 leading-tight">{q.desc}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="border-t border-white/[0.07] pt-4 space-y-4">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Configuración · {MODULE_LABELS[module]}
+          </span>
+        </div>
+
+        {/* ESTUDIO & PROD */}
+        {module === 'studio_stems' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-black/45 border border-white/[0.07]">
+              <button
+                type="button"
+                onClick={() => setStemMode('4_stems')}
+                className={`py-2 px-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  stemMode === '4_stems'
+                    ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-md shadow-violet-900/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                4 Stems
+              </button>
+              <button
+                type="button"
+                onClick={() => setStemMode('6_stems')}
+                className={`py-2 px-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  stemMode === '6_stems'
+                    ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-md shadow-violet-900/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                6 Stems Pro
+              </button>
+            </div>
+
+            <ToggleRow
+              label="Separar batería por piezas"
+              sub="Bombo, Caja, Platos y Toms (DrumSep)"
+              checked={splitDrums}
+              onChange={setSplitDrums}
+            />
+
+            <div className="space-y-3 pt-1">
               <div>
-                <label className="text-xs text-zinc-400 flex justify-between mb-1">
-                  <span>Tono (Pitch Shift)</span>
-                  <span className="text-violet-400 font-mono">{semitones > 0 ? `+${semitones}` : semitones} st</span>
-                </label>
+                <div className="flex justify-between text-xs mb-1.5">
+                  <span className="text-zinc-400">Tono (Pitch Shift)</span>
+                  <span className="text-violet-300 font-mono">{semitones > 0 ? `+${semitones}` : semitones} st</span>
+                </div>
                 <input
                   type="range"
                   min={-6}
@@ -395,14 +503,15 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
                   step={1}
                   value={semitones}
                   onChange={(e) => setSemitones(Number(e.target.value))}
-                  className="w-full accent-violet-500"
+                  className="w-full auralis-slider"
                 />
               </div>
+
               <div>
-                <label className="text-xs text-zinc-400 flex justify-between mb-1">
-                  <span>Velocidad (Tempo)</span>
-                  <span className="text-violet-400 font-mono">{Math.round(tempoRate * 100)}%</span>
-                </label>
+                <div className="flex justify-between text-xs mb-1.5">
+                  <span className="text-zinc-400">Velocidad (Tempo)</span>
+                  <span className="text-violet-300 font-mono">{Math.round(tempoRate * 100)}%</span>
+                </div>
                 <input
                   type="range"
                   min={0.75}
@@ -410,403 +519,220 @@ export function UploadPanel({ onProcess, onUrlJobCreated, uploading }: UploadPan
                   step={0.05}
                   value={tempoRate}
                   onChange={(e) => setTempoRate(Number(e.target.value))}
-                  className="w-full accent-violet-500"
+                  className="w-full auralis-slider"
                 />
               </div>
             </div>
-          )}
 
-          <div className="flex flex-wrap gap-4">
-            {(vocalMode === 'stems' || vocalMode === 'harmonies') && (
-              <>
-                <label className="flex items-center gap-2 text-xs text-fuchsia-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={useBsRoformer}
-                    onChange={(e) => setUseBsRoformer(e.target.checked)}
-                    className="accent-fuchsia-500"
-                  />
-                  Motor BS-Roformer (Acapella Ultra Pro)
-                </label>
-                <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={protectSubBass}
-                    onChange={(e) => setProtectSubBass(e.target.checked)}
-                    className="accent-violet-500"
-                  />
-                  Proteger sub-graves (&lt;120 Hz)
-                </label>
-                <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={exportLrClick}
-                    onChange={(e) => setExportLrClick(e.target.checked)}
-                    className="accent-violet-500"
-                  />
-                  Pista Show (L: Inst / R: Click)
-                </label>
-              </>
+            <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+              <ToggleRow label="Convertir melodía a MIDI (.mid)" checked={exportMidi} onChange={setExportMidi} />
+              <ToggleRow label="Extender Loop x2 (Crossfade)" checked={extendLoop} onChange={setExtendLoop} />
+              <ToggleRow label="Pista Show (L: Inst / R: Click)" checked={exportLrClick} onChange={setExportLrClick} />
+            </div>
+          </div>
+        )}
+
+        {/* VOCAL LAB */}
+        {module === 'vocal_lab' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-1.5">
+              {([
+                { id: 'stems', label: 'Acapella & Karaoke' },
+                { id: 'lead_backing', label: 'Lead vs Coros' },
+                { id: 'harmonies', label: 'Armonías', icon: Users },
+                { id: 'demo_clean', label: 'Demo Celular', icon: Sparkles },
+                { id: 'vocal_align', label: 'Vocal Align', icon: GitMerge },
+              ] as const).map((item) => {
+                const active = vocalMode === item.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setVocalMode(item.id)}
+                    className={`py-2 px-2.5 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                      active
+                        ? 'border-violet-400/60 bg-violet-500/20 text-white'
+                        : 'border-white/[0.07] bg-black/30 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {'icon' in item && <item.icon className="w-3.5 h-3.5" />}
+                    {item.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {vocalMode === 'harmonies' && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {HARMONY_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => toggleHarmony(opt.id)}
+                    className={`px-2.5 py-1.5 rounded-lg border text-left text-[11px] cursor-pointer transition ${
+                      harmonies.includes(opt.id)
+                        ? 'border-violet-400/60 bg-violet-500/15 text-violet-200'
+                        : 'border-white/[0.07] bg-black/25 text-zinc-400'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             )}
-            <label className="flex items-center gap-2 text-xs text-cyan-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={transcribeLyrics}
-                onChange={(e) => setTranscribeLyrics(e.target.checked)}
-                className="accent-cyan-500"
-              />
-              Letra Karaoke sincronizada (Whisper)
-            </label>
-            <label className="flex items-center gap-2 text-xs text-amber-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={detectVocalRange}
-                onChange={(e) => setDetectVocalRange(e.target.checked)}
-                className="accent-amber-500"
-              />
-              Detectar Rango Vocal
-            </label>
-          </div>
-        </div>
-      )}
 
-      {/* ESTUDIO & PRODUCCIÓN */}
-      {module === 'studio_stems' && (
-        <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setStemMode('4_stems')}
-              className={`p-2.5 rounded-lg border text-left cursor-pointer ${
-                stemMode === '4_stems' ? 'border-violet-500 bg-violet-500/15' : 'border-zinc-800'
-              }`}
-            >
-              <div className="text-xs font-medium text-white">4 Stems Ultra Limpios</div>
-              <div className="text-[11px] text-zinc-400">Voz, Batería, Bajo y Otros</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => setStemMode('6_stems')}
-              className={`p-2.5 rounded-lg border text-left cursor-pointer ${
-                stemMode === '6_stems' ? 'border-violet-500 bg-violet-500/15' : 'border-zinc-800'
-              }`}
-            >
-              <div className="text-xs font-medium text-white">6 Stems (Experimental)</div>
-              <div className="text-[11px] text-zinc-400">Agrega Guitarra y Piano</div>
-            </button>
-          </div>
+            {(vocalMode === 'stems' || vocalMode === 'harmonies') && (
+              <div className="space-y-3">
+                <div>
+                  <div className="flex justify-between text-xs mb-1.5">
+                    <span className="text-zinc-400">Tono (Pitch Shift)</span>
+                    <span className="text-violet-300 font-mono">{semitones > 0 ? `+${semitones}` : semitones} st</span>
+                  </div>
+                  <input type="range" min={-6} max={6} step={1} value={semitones} onChange={(e) => setSemitones(Number(e.target.value))} className="w-full auralis-slider" />
+                </div>
+                <div>
+                  <div className="flex justify-between text-xs mb-1.5">
+                    <span className="text-zinc-400">Velocidad (Tempo)</span>
+                    <span className="text-violet-300 font-mono">{Math.round(tempoRate * 100)}%</span>
+                  </div>
+                  <input type="range" min={0.75} max={1.25} step={0.05} value={tempoRate} onChange={(e) => setTempoRate(Number(e.target.value))} className="w-full auralis-slider" />
+                </div>
+              </div>
+            )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="text-xs text-zinc-400 flex justify-between mb-1">
-                <span>Tono</span>
-                <span className="text-violet-400 font-mono">{semitones > 0 ? `+${semitones}` : semitones} st</span>
-              </label>
-              <input
-                type="range"
-                min={-6}
-                max={6}
-                step={1}
-                value={semitones}
-                onChange={(e) => setSemitones(Number(e.target.value))}
-                className="w-full accent-violet-500"
-              />
-            </div>
-            <div>
-              <label className="text-xs text-zinc-400 flex justify-between mb-1">
-                <span>Velocidad</span>
-                <span className="text-violet-400 font-mono">{Math.round(tempoRate * 100)}%</span>
-              </label>
-              <input
-                type="range"
-                min={0.75}
-                max={1.25}
-                step={0.05}
-                value={tempoRate}
-                onChange={(e) => setTempoRate(Number(e.target.value))}
-                className="w-full accent-violet-500"
-              />
+            <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+              {(vocalMode === 'stems' || vocalMode === 'harmonies') && (
+                <>
+                  <ToggleRow label="Motor BS-Roformer" sub="Acapella calidad de estudio" checked={useBsRoformer} onChange={setUseBsRoformer} />
+                  <ToggleRow label="Proteger sub-graves (<120 Hz)" checked={protectSubBass} onChange={setProtectSubBass} />
+                  <ToggleRow label="Pista Show (L: Inst / R: Click)" checked={exportLrClick} onChange={setExportLrClick} />
+                </>
+              )}
+              <ToggleRow label="Letra Karaoke sincronizada" checked={transcribeLyrics} onChange={setTranscribeLyrics} />
+              <ToggleRow label="Detectar Rango Vocal" checked={detectVocalRange} onChange={setDetectVocalRange} />
             </div>
           </div>
+        )}
 
-          <div className="flex flex-wrap gap-4">
-            <label className="flex items-center gap-2 text-xs text-amber-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={splitDrums}
-                onChange={(e) => setSplitDrums(e.target.checked)}
-                className="accent-amber-500"
-              />
-              Separar Batería por piezas (Bombo/Caja/Platos)
-            </label>
-            <label className="flex items-center gap-2 text-xs text-emerald-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={exportMidi}
-                onChange={(e) => setExportMidi(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              Convertir Melodía a MIDI (.mid)
-            </label>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={extendLoop}
-                onChange={(e) => setExtendLoop(e.target.checked)}
-                className="accent-violet-500"
-              />
-              Extender Loop x2 (crossfade)
-            </label>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={exportLrClick}
-                onChange={(e) => setExportLrClick(e.target.checked)}
-                className="accent-violet-500"
-              />
-              Pista Show (L/R Click)
-            </label>
+        {/* POSTPROD & VIDEO */}
+        {module === 'post_prod' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['light', 'medium', 'strong'] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setDenoiseLevel(lvl)}
+                  className={`py-1.5 text-xs rounded-lg border cursor-pointer transition ${
+                    denoiseLevel === lvl
+                      ? 'border-violet-400/60 bg-violet-500/20 text-white'
+                      : 'border-white/[0.07] bg-black/30 text-zinc-400'
+                  }`}
+                >
+                  {lvl === 'light' ? 'Suave' : lvl === 'medium' ? 'Medio' : 'Fuerte'}
+                </button>
+              ))}
+            </div>
+            <div className="space-y-1.5">
+              <ToggleRow label="Filtro de viento" checked={windFilter} onChange={setWindFilter} />
+              <ToggleRow label="Quitar eco / reverb" checked={dereverb} onChange={setDereverb} />
+              <ToggleRow label="Claridad de diálogo" checked={vocalPresence} onChange={setVocalPresence} />
+              <ToggleRow label="Compresión vocal" checked={compress} onChange={setCompress} />
+              <ToggleRow label="Auto-Cut silencios" checked={autoCutSilence} onChange={setAutoCutSilence} />
+              <ToggleRow label="Generar Subtítulos (.SRT)" checked={transcribeLyrics} onChange={setTranscribeLyrics} />
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* POSTPROD & VIDEO */}
-      {module === 'post_prod' && (
-        <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-4">
-          <div className="grid grid-cols-3 gap-2">
-            {(['light', 'medium', 'strong'] as const).map((lvl) => (
+        {/* MASTER & BROADCAST */}
+        {module === 'master_broadcast' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
-                key={lvl}
                 type="button"
-                onClick={() => setDenoiseLevel(lvl)}
-                className={`py-1.5 text-xs rounded-lg border cursor-pointer ${
-                  denoiseLevel === lvl ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
+                onClick={() => setMasterMode('lufs')}
+                className={`py-2 px-2 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                  masterMode === 'lufs' ? 'border-violet-400/60 bg-violet-500/20 text-white' : 'border-white/[0.07] bg-black/30 text-zinc-400'
                 }`}
               >
-                Ruido: {lvl === 'light' ? 'Suave' : lvl === 'medium' ? 'Medio' : 'Fuerte'}
+                LUFS
               </button>
-            ))}
-          </div>
-          <div className="flex flex-wrap gap-4">
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input type="checkbox" checked={windFilter} onChange={(e) => setWindFilter(e.target.checked)} className="accent-violet-500" />
-              Filtro viento
-            </label>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input type="checkbox" checked={dereverb} onChange={(e) => setDereverb(e.target.checked)} className="accent-violet-500" />
-              Quitar eco
-            </label>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input type="checkbox" checked={vocalPresence} onChange={(e) => setVocalPresence(e.target.checked)} className="accent-violet-500" />
-              Claridad diálogo
-            </label>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input type="checkbox" checked={compress} onChange={(e) => setCompress(e.target.checked)} className="accent-violet-500" />
-              Compresión
-            </label>
-            <label className="flex items-center gap-2 text-xs text-emerald-300 cursor-pointer">
-              <input type="checkbox" checked={autoCutSilence} onChange={(e) => setAutoCutSilence(e.target.checked)} className="accent-emerald-500" />
-              Auto-Cut silencios
-            </label>
-            <label className="flex items-center gap-2 text-xs text-cyan-300 cursor-pointer">
-              <input type="checkbox" checked={transcribeLyrics} onChange={(e) => setTranscribeLyrics(e.target.checked)} className="accent-cyan-500" />
-              Generar Subtítulos (.SRT)
-            </label>
-          </div>
-        </div>
-      )}
-
-      {/* MASTER & BROADCAST */}
-      {module === 'master_broadcast' && (
-        <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-4">
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => setMasterMode('lufs')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                masterMode === 'lufs' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              Master LUFS
-            </button>
-            <button
-              type="button"
-              onClick={() => setMasterMode('matchering')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                masterMode === 'matchering' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              Match EQ (Referencia)
-            </button>
-            <button
-              type="button"
-              onClick={() => setMasterMode('setlist')}
-              className={`py-2 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                masterMode === 'setlist' ? 'border-violet-500 bg-violet-500/15 text-violet-300' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              <ListMusic className="w-3.5 h-3.5" /> Setlist Show
-            </button>
-          </div>
-
-          {masterMode !== 'matchering' && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {MASTER_PRESETS.map((p) => (
-                <button
-                  key={p.label}
-                  type="button"
-                  onClick={() => { setTargetLufs(p.lufs); setTruePeak(p.tp) }}
-                  className={`p-2 rounded-lg border text-left cursor-pointer ${
-                    targetLufs === p.lufs && truePeak === p.tp ? 'border-violet-500 bg-violet-500/15' : 'border-zinc-800'
-                  }`}
-                >
-                  <div className="text-xs font-medium text-white">{p.label}</div>
-                  <div className="text-[11px] text-violet-400 font-mono">{p.lufs} LUFS</div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Selector Origen: Archivo Local vs Link de YouTube */}
-      <div className="space-y-3 pt-1 border-t border-zinc-800/80">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSourceMode('file')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border cursor-pointer ${
-              sourceMode === 'file'
-                ? 'border-violet-500 bg-violet-500/15 text-violet-300'
-                : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Upload className="w-3.5 h-3.5" /> Subir Archivo
-          </button>
-          <button
-            type="button"
-            onClick={() => setSourceMode('youtube')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border cursor-pointer ${
-              sourceMode === 'youtube'
-                ? 'border-red-500/70 bg-red-500/10 text-red-300'
-                : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Link2 className="w-3.5 h-3.5" /> Pegar Link de YouTube (Sin anuncios ni virus)
-          </button>
-        </div>
-
-        {sourceMode === 'youtube' ? (
-          <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-3">
-            <input
-              type="url"
-              value={youtubeUrl}
-              onChange={(e) => setYoutubeUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=... o https://youtu.be/..."
-              className="w-full bg-zinc-900 border border-zinc-700 focus:border-violet-500 rounded-xl px-4 py-2.5 text-sm text-white placeholder-zinc-500 outline-none"
-            />
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {YT_QUALITIES.map((q) => (
-                <button
-                  key={q.id}
-                  type="button"
-                  onClick={() => setYtQuality(q.id)}
-                  className={`p-2 rounded-lg border text-left cursor-pointer ${
-                    ytQuality === q.id ? 'border-violet-500 bg-violet-500/15' : 'border-zinc-800 bg-zinc-900/50'
-                  }`}
-                >
-                  <div className="text-xs font-medium text-white">{q.label}</div>
-                  <div className="text-[10px] text-zinc-400 leading-tight mt-0.5">{q.desc}</div>
-                </button>
-              ))}
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
               <button
                 type="button"
-                onClick={() => handleSubmit(true)}
-                disabled={!youtubeUrl.trim() || isBusy}
-                className="flex-1 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 rounded-xl text-xs font-medium text-white flex items-center justify-center gap-2 cursor-pointer"
+                onClick={() => setMasterMode('matchering')}
+                className={`py-2 px-2 rounded-lg border text-xs font-medium cursor-pointer transition ${
+                  masterMode === 'matchering' ? 'border-violet-400/60 bg-violet-500/20 text-white' : 'border-white/[0.07] bg-black/30 text-zinc-400'
+                }`}
               >
-                {submittingUrl ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4 text-emerald-400" />}
-                Solo Descargar Audio Limpio (~5 seg)
+                Match EQ
               </button>
-
               <button
                 type="button"
-                onClick={() => handleSubmit(false)}
-                disabled={!youtubeUrl.trim() || isBusy}
-                className="flex-1 px-4 py-2.5 bg-violet-600 hover:bg-violet-500 disabled:opacity-50 rounded-xl text-xs font-medium text-white flex items-center justify-center gap-2 cursor-pointer"
+                onClick={() => setMasterMode('setlist')}
+                className={`py-2 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1 cursor-pointer transition ${
+                  masterMode === 'setlist' ? 'border-violet-400/60 bg-violet-500/20 text-white' : 'border-white/[0.07] bg-black/30 text-zinc-400'
+                }`}
               >
-                {submittingUrl ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sliders className="w-4 h-4" />}
-                Descargar y Procesar en {MODULES.find((m) => m.id === module)?.label}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            <div className="flex flex-col sm:flex-row items-center gap-3">
-              <label className="flex-1 w-full flex items-center justify-center gap-2 px-4 py-3 border border-dashed border-zinc-700 hover:border-violet-500 rounded-xl cursor-pointer text-sm text-zinc-300 transition">
-                <Upload className="w-4 h-4 text-violet-400 shrink-0" />
-                <span className="truncate">
-                  {file
-                    ? isSetlist && extraFiles.length > 0
-                      ? `${file.name} (+${extraFiles.length} temas más)`
-                      : file.name
-                    : isSetlist
-                      ? 'Seleccionar múltiples canciones para el Setlist'
-                      : module === 'vocal_lab' && vocalMode === 'vocal_align'
-                        ? '1. Subir Voz Secundaria / Coro a alinear'
-                        : module === 'post_prod'
-                          ? 'Subir Audio o Video (.MP4 / .MOV / .WAV / .MP3)'
-                          : 'Seleccionar Audio (.MP3 / .WAV / .M4A)'}
-                </span>
-                <input
-                  type="file"
-                  multiple={isSetlist}
-                  accept={module === 'post_prod' ? 'audio/*,video/mp4,video/quicktime,.mp4,.mov' : 'audio/*'}
-                  className="hidden"
-                  onChange={(e) => {
-                    const files = Array.from(e.target.files || [])
-                    setFile(files[0] || null)
-                    setExtraFiles(files.slice(1))
-                  }}
-                />
-              </label>
-
-              <button
-                type="button"
-                onClick={() => handleSubmit(false)}
-                disabled={!file || isBusy}
-                className="w-full sm:w-auto px-6 py-3 bg-violet-600 hover:bg-violet-500 disabled:opacity-50 rounded-xl text-sm font-medium flex items-center justify-center gap-2 transition cursor-pointer shrink-0"
-              >
-                {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sliders className="w-4 h-4" />}
-                Procesar
+                <ListMusic className="w-3.5 h-3.5" /> Setlist
               </button>
             </div>
 
-            {needsReference && (
-              <label className="w-full flex items-center justify-center gap-2 px-4 py-2.5 border border-dashed border-amber-500/50 hover:border-amber-400 bg-amber-500/5 rounded-xl cursor-pointer text-xs text-amber-200 transition">
-                <Upload className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span className="truncate">
-                  {referenceFile
-                    ? `Referencia: ${referenceFile.name}`
-                    : module === 'vocal_lab'
-                      ? '2. Subir Voz Guía (la pista principal contra la que se alineará)'
-                      : '2. Subir Canción Comercial de Referencia (para copiar su balance EQ/LUFS)'}
-                </span>
-                <input
-                  type="file"
-                  accept="audio/*"
-                  className="hidden"
-                  onChange={(e) => setReferenceFile(e.target.files?.[0] || null)}
-                />
-              </label>
+            {masterMode !== 'matchering' && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {MASTER_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => { setTargetLufs(p.lufs); setTruePeak(p.tp) }}
+                    className={`p-2 rounded-lg border text-left cursor-pointer transition ${
+                      targetLufs === p.lufs && truePeak === p.tp
+                        ? 'border-violet-400/60 bg-violet-500/15'
+                        : 'border-white/[0.07] bg-black/30'
+                    }`}
+                  >
+                    <div className="text-xs font-medium text-white">{p.label}</div>
+                    <div className="text-[11px] text-violet-300 font-mono">{p.lufs} LUFS</div>
+                  </button>
+                ))}
+              </div>
             )}
           </div>
         )}
       </div>
+
+      {/* Botones CTA */}
+      {sourceMode === 'youtube' ? (
+        <div className="space-y-2 pt-1">
+          <button
+            type="button"
+            onClick={() => handleSubmit(false)}
+            disabled={!youtubeUrl.trim() || isBusy}
+            className="w-full py-3 px-4 bg-gradient-to-r from-violet-600 via-purple-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 rounded-xl text-xs font-semibold text-white flex items-center justify-center gap-2 transition cursor-pointer glow-violet"
+          >
+            {submittingUrl ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sliders className="w-4 h-4" />}
+            Procesar en {MODULE_LABELS[module]} (GPU T4)
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSubmit(true)}
+            disabled={!youtubeUrl.trim() || isBusy}
+            className="w-full py-2.5 px-4 bg-white/[0.05] hover:bg-white/[0.09] border border-white/10 disabled:opacity-40 rounded-xl text-xs font-medium text-zinc-200 flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            Solo Descargar Audio Limpio
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => handleSubmit(false)}
+          disabled={!file || isBusy}
+          className="w-full py-3 px-4 bg-gradient-to-r from-violet-600 via-purple-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 rounded-xl text-sm font-semibold text-white flex items-center justify-center gap-2 transition cursor-pointer glow-violet"
+        >
+          {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sliders className="w-4 h-4" />}
+          {uploading ? 'Subiendo audio...' : module === 'studio_stems' ? 'Separar Stems (GPU T4)' : 'Procesar Audio (GPU T4)'}
+        </button>
+      )}
     </section>
   )
 }
