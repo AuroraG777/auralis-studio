@@ -546,3 +546,43 @@ def admin_clean_job_storage(job_id: str, authorization: Optional[str] = Header(d
     }).eq("id", job_id).execute()
 
     return {"cleaned": True, "removed_count": removed_count, "job_id": job_id}
+
+class AdminRoleUpdateRequest(BaseModel):
+    role: str
+
+
+@app.patch("/api/admin/users/{target_user_id}/role")
+def admin_update_user_role(
+    target_user_id: str,
+    req: AdminRoleUpdateRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    admin_user = require_admin(authorization)
+    new_role = (req.role or "").strip().lower()
+    if new_role not in ("free", "pro"):
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se permite cambiar entre 'free' y 'pro'. 'founder' es exclusivo.",
+        )
+
+    try:
+        rpc_res = supabase.rpc(
+            "admin_set_user_role",
+            {
+                "p_target_user_id": target_user_id,
+                "p_role": new_role,
+                "p_admin_id": admin_user["id"],
+            },
+        ).execute()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error cambiando rol: {str(e)}")
+
+    result = rpc_res.data or {}
+    if not result.get("ok"):
+        err = result.get("error")
+        if err == "user_not_found":
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+        if err == "cannot_change_founder":
+            raise HTTPException(status_code=403, detail="No se puede modificar el rol de la cuenta founder.")
+        raise HTTPException(status_code=400, detail="No se pudo cambiar el rol.")
+    return result

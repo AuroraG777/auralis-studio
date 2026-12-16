@@ -177,6 +177,30 @@ export function AdminPanel({ onBalanceChanged }: { onBalanceChanged?: () => void
     }
   }
 
+  const changeUserRole = async (user: AdminUser, role: 'free' | 'pro') => {
+    if (busyUserId || user.is_admin || user.role === role) return
+    setBusyUserId(user.id)
+    setError(null)
+    try {
+      const headers = await getHeaders()
+      const res = await fetch(`${API_URL}/api/admin/users/${user.id}/role`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ role }),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(err.detail || 'No se pudo cambiar el rol.')
+      }
+      showToast(`${user.email}: rol actualizado a ${role.toUpperCase()}.`)
+      await loadOverview()
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Error cambiando rol.')
+    } finally {
+      setBusyUserId(null)
+    }
+  }
+
   const cleanJobStorage = async (job: AdminJob) => {
     if (cleaningJobId) return
     if (!confirm(`¿Borrar los archivos de audio de "${job.title}" en Supabase Storage?\n\nSe conservará la fila de historial.`)) return
@@ -317,15 +341,33 @@ export function AdminPanel({ onBalanceChanged }: { onBalanceChanged?: () => void
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-medium text-white truncate">{u.email}</span>
-                        <span
-                          className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border ${
-                            u.is_admin
-                              ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                              : 'border-white/10 bg-white/[0.04] text-zinc-400'
-                          }`}
-                        >
-                          {u.is_admin ? 'founder' : u.role}
-                        </span>
+                        {u.is_admin ? (
+                          <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border border-emerald-400/40 bg-emerald-500/15 text-emerald-300">
+                            founder
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center rounded-md border border-white/10 bg-black/50 overflow-hidden">
+                            {(['free', 'pro'] as const).map((r, idx) => (
+                              <button
+                                key={r}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => changeUserRole(u, r)}
+                                className={`px-2 py-0.5 text-[10px] font-mono uppercase transition cursor-pointer disabled:opacity-50 ${
+                                  idx > 0 ? 'border-l border-white/10' : ''
+                                } ${
+                                  u.role === r
+                                    ? r === 'pro'
+                                      ? 'bg-violet-500/25 text-violet-200 font-semibold'
+                                      : 'bg-white/[0.12] text-white font-semibold'
+                                    : 'text-zinc-500 hover:text-zinc-200'
+                                }`}
+                              >
+                                {r}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
                         <span>Comprados: <strong className="text-zinc-200">{u.total_purchased}</strong></span>
