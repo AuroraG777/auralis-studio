@@ -8,7 +8,7 @@ import {
   Activity, Guitar, FileAudio, Subtitles, AlignLeft, RotateCcw,
 } from "lucide-react"
 import type { AudioJob } from "../types/audio"
-import { exportCustomMixWav } from "../utils/audioExport"
+import { exportCustomMixWav, type ExportFormat } from "../utils/audioExport"
 
 const peaksCache = new Map<string, number[]>()
 let sharedDecodeCtx: AudioContext | null = null
@@ -457,6 +457,7 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   const [liveSemitones, setLiveSemitones] = useState<number>(0)
   const [liveTempo, setLiveTempo] = useState<number>(1.0)
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("mp3")
 
   const [volumes, setVolumes] = useState<Record<string, number>>({})
   const [pans, setPans] = useState<Record<string, number>>({})
@@ -779,7 +780,7 @@ export function Mixer({ job }: { job: AudioJob }) {
     if (!stems.length) return
     setExporting(true)
     try {
-      await exportCustomMixWav(stems, volumes, muted, soloed, job.title)
+      await exportCustomMixWav(stems, volumes, muted, soloed, job.title, exportFormat)
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : "No se pudo exportar la mezcla.")
     } finally {
@@ -872,10 +873,41 @@ export function Mixer({ job }: { job: AudioJob }) {
               </a>
             )}
             {stems.length > 0 && (
-              <button onClick={handleBounceExport} disabled={exporting} className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 disabled:opacity-50 text-zinc-100 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer">
-                {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Disc3 className="w-3.5 h-3.5 text-emerald-400" />}
-                {exporting ? "Renderizando..." : "Mezcla WAV"}
-              </button>
+              <div className="inline-flex items-center rounded-lg border border-white/10 bg-black/30 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setExportFormat("mp3")}
+                  disabled={exporting}
+                  className={`px-2 py-1.5 text-[11px] font-mono font-semibold transition cursor-pointer ${
+                    exportFormat === "mp3"
+                      ? "bg-violet-500/25 text-violet-200"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  MP3
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExportFormat("wav")}
+                  disabled={exporting}
+                  className={`px-2 py-1.5 text-[11px] font-mono font-semibold border-l border-white/10 transition cursor-pointer ${
+                    exportFormat === "wav"
+                      ? "bg-violet-500/25 text-violet-200"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  WAV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBounceExport}
+                  disabled={exporting}
+                  className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border-l border-white/10 disabled:opacity-50 text-zinc-100 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Disc3 className="w-3.5 h-3.5 text-emerald-400" />}
+                  {exporting ? "Renderizando..." : `Mezcla ${exportFormat.toUpperCase()}`}
+                </button>
+              </div>
             )}
           </div>
         )}

@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "@supabase/supabase-js": "^2.120.0",
     "jszip": "^3.10.2",
     "lucide-react": "^1.90.0",
