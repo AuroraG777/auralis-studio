@@ -455,8 +455,8 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(job.duration_seconds || 0)
 
-  const [liveSemitones, setLiveSemitones] = useState<number>(Number(job.parameters?.semitones || 0))
-  const [liveTempo, setLiveTempo] = useState<number>(Number(job.parameters?.tempo_rate || 1.0))
+  const [liveSemitones, setLiveSemitones] = useState<number>(0)
+  const [liveTempo, setLiveTempo] = useState<number>(1.0)
 
   const [volumes, setVolumes] = useState<Record<string, number>>({})
   const [pans, setPans] = useState<Record<string, number>>({})
@@ -564,8 +564,8 @@ export function Mixer({ job }: { job: AudioJob }) {
     setIsPlaying(false)
     setCurrentTime(0)
     setDuration(job.duration_seconds || 0)
-    setLiveSemitones(Number(job.parameters?.semitones || 0))
-    setLiveTempo(Number(job.parameters?.tempo_rate || 1.0))
+    setLiveSemitones(0)
+    setLiveTempo(1.0)
     setMuted({})
     setSoloed({})
     setPans({})
