@@ -185,7 +185,8 @@ def _process_single_job(job: dict, supabase):
             output_format="FLAC",
             model_file_dir="/models",
             normalization_threshold=0.9,
-            mdxc_params={"overlap": 8, "batch_size": 4},
+            use_autocast=True,
+            mdxc_params={"overlap": 4, "batch_size": 4},
         )
         output_files = {}
 
@@ -233,7 +234,8 @@ def _process_single_job(job: dict, supabase):
                 output_format="FLAC",
                 model_file_dir="/models",
                 normalization_threshold=0.9,
-                mdxc_params={"overlap": 8, "batch_size": 4},
+                use_autocast=True,
+                mdxc_params={"overlap": 4, "batch_size": 4},
             )
             sep_vocal.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
             stage1_files = sep_vocal.separate(str(input_file))
@@ -258,7 +260,7 @@ def _process_single_job(job: dict, supabase):
                 output_format="FLAC",
                 model_file_dir="/models",
                 normalization_threshold=0.9,
-                demucs_params={"shifts": 4, "overlap": 0.5},
+                demucs_params={"shifts": 2, "overlap": 0.25},
             )
             if is_six:
                 sep_inst.load_model(model_filename="htdemucs_6s.yaml")
