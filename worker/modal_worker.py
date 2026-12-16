@@ -293,6 +293,12 @@ def _process_single_job(job: dict, supabase):
 
         yt_url = params.get("source_url") or params.get("youtube_url")
         if original_path == "youtube_pending" or yt_url:
+            admin_email = os.environ.get("ADMIN_EMAIL", "auroragc21@gmail.com").strip().lower()
+            prof_check = supabase.table("profiles").select("email, is_admin").eq("id", user_id).execute()
+            prof_row = (prof_check.data or [{}])[0]
+            user_email = str(prof_row.get("email") or "").strip().lower()
+            if not (bool(prof_row.get("is_admin")) or user_email == admin_email):
+                raise PermissionError("La importación desde YouTube solo está habilitada para el administrador.")
             raw_q = str(params.get("yt_quality") or params.get("output_format") or "mp3").lower()
             if "wav" in raw_q:
                 out_fmt, quality = "wav", "0"
@@ -643,6 +649,21 @@ def _process_single_job(job: dict, supabase):
         print(f"❌ Error en job {job_id}: {err_msg}")
         traceback.print_exc()
         update_job({"status": "failed", "error_message": err_msg})
+        if params.get("credit_charged"):
+            try:
+                cost = int(params.get("credit_cost") or 1)
+                ref_res = supabase.rpc(
+                    "refund_song_credit",
+                    {
+                        "p_user_id": user_id,
+                        "p_job_id": job_id,
+                        "p_amount": cost,
+                        "p_note": f"Reembolso automático: {type(e).__name__}",
+                    },
+                ).execute()
+                print(f"💸 Reembolso automático job {job_id}: {ref_res.data}")
+            except Exception as ref_exc:
+                print(f"⚠️ No se pudo reembolsar crédito de job {job_id}: {ref_exc}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

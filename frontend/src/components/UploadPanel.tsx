@@ -262,15 +262,19 @@ export function UploadPanel({
       if (!youtubeUrl.trim()) return
       setSubmittingUrl(true)
       try {
-        const { data: { user } } = await supabase.auth.getUser()
-        if (!user) throw new Error('Sesión no iniciada')
+        const { data: { session } } = await supabase.auth.getSession()
+        if (!session?.user || !session.access_token) throw new Error('Sesión no iniciada')
+        const user = session.user
         const parameters = {
           ...(downloadOnly ? {} : buildParameters()),
           yt_quality: ytQuality,
         }
         const res = await fetch(`${API_URL}/api/jobs/from-url`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.access_token}`,
+          },
           body: JSON.stringify({
             user_id: user.id,
             url: youtubeUrl.trim(),

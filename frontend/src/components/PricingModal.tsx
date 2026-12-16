@@ -1,130 +1,255 @@
-import { X, Check, Crown, Sparkles } from 'lucide-react'
+import { useState } from 'react'
+import { X, Check, Copy, MessageCircle, Sparkles, Coins, ShieldCheck } from 'lucide-react'
 
 interface PricingModalProps {
   open: boolean
   currentRole: string
+  creditsSongs: number
+  userEmail?: string
   onClose: () => void
 }
 
-const PLANS = [
+// Ajusta precios o cantidades aquí cuando quieras
+const CREDIT_PACKS = [
   {
-    name: 'Free',
-    price: '$0',
-    period: '/ mes',
-    minutes: '15 min / mes',
+    id: 'pack_5',
+    name: 'Pack Inicial',
+    credits: 5,
+    priceLabel: '$3.990',
+    perSong: '$798 c/u',
     features: [
-      'Separación 4 Stems estándar',
-      'Acapella y Karaoke básico',
-      'Detector de BPM, Key y Acordes',
-      'Exportación FLAC individual',
+      '1 canción = 1 crédito (sin vencimiento)',
+      '4 Stems y 6 Stems Pro · BS-Roformer SW',
+      'DrumSep 6 piezas (Kick, Snare, Toms, HH, Ride, Crash)',
+      'Descarga MP3 320 kbps, WAV y FLAC original',
     ],
   },
   {
-    name: 'Pro',
-    price: '$14',
-    period: '/ mes',
-    minutes: '300 min / mes',
+    id: 'pack_10',
+    name: 'Pack Estudio',
+    credits: 10,
+    priceLabel: '$6.990',
+    perSong: '$699 c/u',
     highlight: true,
     features: [
-      'Motor BS-Roformer (Acapella Ultra Pro)',
-      'Generador de Armonías y Coros IA',
-      'Lead vs. Backing Vocals + Vocal Align',
-      'Letra Karaoke sincronizada (.SRT)',
-      'Convertidor Audio a MIDI (.MID)',
-      'Match EQ por referencia + Stems ZIP',
+      'Todo lo del Pack Inicial (sin vencimiento)',
+      'Vocal Lab (Lead vs. Coros) y Karaoke',
+      'Pista Show L/R + click separado + BPM',
+      'EQ Master interactivo y export en ZIP',
     ],
   },
   {
-    name: 'Studio',
-    price: '$39',
-    period: '/ mes',
-    minutes: 'Ilimitado',
+    id: 'pack_25',
+    name: 'Pack Banda',
+    credits: 25,
+    priceLabel: '$14.990',
+    perSong: '$600 c/u',
     features: [
-      'Todo lo incluido en el plan Pro',
-      'Drum Stem Splitter (Bombo/Caja/Platos)',
-      'Preparador de Setlist en lote',
-      'Postprod de rodajes y Auto-Cut',
-      'Prioridad máxima de procesamiento',
+      'Ideal para repertorios, bandas y coros',
+      'Incluye todos los módulos de Auralis Studio',
+      'Sin vencimiento ni cobros mensuales',
+      'Mejor precio por canción procesada',
     ],
   },
 ]
 
-export function PricingModal({ open, currentRole, onClose }: PricingModalProps) {
+const BANK_NAME = import.meta.env.VITE_BANK_NAME || ''
+const BANK_ACCOUNT_TYPE = import.meta.env.VITE_BANK_ACCOUNT_TYPE || ''
+const BANK_ACCOUNT_NUMBER = import.meta.env.VITE_BANK_ACCOUNT_NUMBER || ''
+const BANK_HOLDER = import.meta.env.VITE_BANK_HOLDER || ''
+const BANK_RUT = import.meta.env.VITE_BANK_RUT || ''
+const BANK_EMAIL = import.meta.env.VITE_BANK_EMAIL || ''
+const WHATSAPP_RAW = import.meta.env.VITE_WHATSAPP_NUMBER || ''
+
+const HAS_BANK_INFO = Boolean(BANK_NAME && BANK_ACCOUNT_NUMBER)
+const WHATSAPP_DIGITS = WHATSAPP_RAW.replace(/\D/g, '')
+
+export function PricingModal({ open, currentRole, creditsSongs, userEmail, onClose }: PricingModalProps) {
+  const [selectedPackId, setSelectedPackId] = useState<string>('pack_10')
+  const [copied, setCopied] = useState(false)
+
   if (!open) return null
 
+  const selectedPack = CREDIT_PACKS.find((p) => p.id === selectedPackId) || CREDIT_PACKS[1]
+  const isFounder = currentRole.toLowerCase() === 'founder'
+
+  const transferLines = [
+    BANK_HOLDER && `Nombre: ${BANK_HOLDER}`,
+    BANK_RUT && `RUT: ${BANK_RUT}`,
+    BANK_NAME && `Banco: ${BANK_NAME}`,
+    BANK_ACCOUNT_TYPE && `Tipo: ${BANK_ACCOUNT_TYPE}`,
+    BANK_ACCOUNT_NUMBER && `N° Cuenta: ${BANK_ACCOUNT_NUMBER}`,
+    BANK_EMAIL && `Correo: ${BANK_EMAIL}`,
+    `Monto: ${selectedPack.priceLabel} CLP (${selectedPack.name} - ${selectedPack.credits} créditos)`,
+    userEmail && `Cuenta Auralis: ${userEmail}`,
+  ].filter(Boolean) as string[]
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(transferLines.join('\n'))
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2200)
+    } catch {
+      /* silencioso */
+    }
+  }
+
+  const waMessage = encodeURIComponent(
+    `Hola! Quiero recargar el ${selectedPack.name} (${selectedPack.credits} créditos - ${selectedPack.priceLabel} CLP) en Auralis Studio.\nMi correo de cuenta es: ${userEmail || 'sin correo'}`
+  )
+  const waHref = WHATSAPP_DIGITS ? `https://wa.me/${WHATSAPP_DIGITS}?text=${waMessage}` : ''
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-4xl w-full p-6 space-y-6 relative max-h-[90vh] overflow-y-auto">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      onClick={onClose}
+    >
+      <div
+        className="bg-[#0d0d16] border border-white/12 rounded-2xl max-w-4xl w-full p-5 sm:p-6 space-y-5 relative max-h-[92vh] overflow-y-auto shadow-2xl shadow-black/80"
+        onClick={(e) => e.stopPropagation()}
+      >
         <button
+          type="button"
           onClick={onClose}
-          className="absolute top-4 right-4 p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-zinc-800 cursor-pointer"
+          aria-label="Cerrar"
+          className="absolute top-4 right-4 p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-white/[0.06] cursor-pointer"
         >
           <X className="w-5 h-5" />
         </button>
 
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 text-violet-400 text-xs font-medium uppercase tracking-wider">
-            <Sparkles className="w-4 h-4" /> Planes Auralis Studio
+        <div className="space-y-1 pr-10">
+          <div className="flex items-center gap-2 text-violet-400 text-[11px] font-medium uppercase tracking-wider">
+            <Sparkles className="w-3.5 h-3.5" /> Créditos Auralis Studio · Beta
           </div>
-          <h2 className="text-2xl font-bold text-white">Elige tu capacidad de estudio</h2>
-          <p className="text-xs text-zinc-400">
-            Tu plan actual: <strong className="text-emerald-400 uppercase">{currentRole}</strong>
+          <h2 className="text-xl sm:text-2xl font-bold text-white">Recarga créditos por canción</h2>
+          <p className="text-xs text-zinc-400 flex flex-wrap items-center gap-2">
+            <span>
+              Saldo actual:{' '}
+              <strong className={isFounder ? 'text-emerald-400' : creditsSongs > 0 ? 'text-violet-300' : 'text-amber-300'}>
+                {isFounder ? 'Founder · Ilimitado' : `${creditsSongs} ${creditsSongs === 1 ? 'crédito' : 'créditos'}`}
+              </strong>
+            </span>
+            <span className="text-zinc-600">•</span>
+            <span>Sin suscripción ni vencimiento</span>
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {PLANS.map((plan) => {
-            const isCurrent = currentRole.toLowerCase() === plan.name.toLowerCase()
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          {CREDIT_PACKS.map((pack) => {
+            const isSelected = selectedPack.id === pack.id
             return (
-              <div
-                key={plan.name}
-                className={`rounded-2xl p-5 border flex flex-col justify-between space-y-5 ${
-                  plan.highlight
-                    ? 'border-violet-500 bg-violet-500/10'
-                    : 'border-zinc-800 bg-zinc-950'
+              <button
+                key={pack.id}
+                type="button"
+                onClick={() => setSelectedPackId(pack.id)}
+                className={`text-left rounded-2xl p-4 border flex flex-col justify-between space-y-4 transition cursor-pointer ${
+                  isSelected
+                    ? 'border-violet-400/70 bg-violet-500/12 shadow-[0_0_24px_-10px_rgba(139,92,246,0.65)]'
+                    : pack.highlight
+                      ? 'border-violet-500/35 bg-violet-500/[0.06] hover:border-violet-400/60'
+                      : 'border-white/[0.09] bg-black/35 hover:border-white/25'
                 }`}
               >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-base font-semibold text-white flex items-center gap-1.5">
-                      {plan.name === 'Studio' && <Crown className="w-4 h-4 text-amber-400" />}
-                      {plan.name}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-white flex items-center gap-1.5">
+                      <Coins className="w-4 h-4 text-violet-300" />
+                      {pack.name}
                     </span>
-                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-violet-300">
-                      {plan.minutes}
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-black/50 border border-white/10 text-violet-200">
+                      {pack.credits} canciones
                     </span>
                   </div>
 
-                  <div className="flex items-baseline gap-1">
-                    <span className="text-3xl font-bold text-white">{plan.price}</span>
-                    <span className="text-xs text-zinc-400">{plan.period}</span>
+                  <div>
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-2xl sm:text-3xl font-bold text-white">{pack.priceLabel}</span>
+                      <span className="text-[11px] text-zinc-400">CLP · pago único</span>
+                    </div>
+                    <div className="text-[11px] text-emerald-300/90 font-mono mt-0.5">{pack.perSong}</div>
                   </div>
 
-                  <ul className="space-y-2 text-xs text-zinc-300">
-                    {plan.features.map((feat) => (
+                  <ul className="space-y-1.5 text-[11px] text-zinc-300">
+                    {pack.features.map((feat) => (
                       <li key={feat} className="flex items-start gap-2">
-                        <Check className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
                         <span>{feat}</span>
                       </li>
                     ))}
                   </ul>
                 </div>
 
-                <button
-                  onClick={onClose}
-                  className={`w-full py-2.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-                    isCurrent
-                      ? 'bg-zinc-800 text-zinc-400'
-                      : plan.highlight
-                        ? 'bg-violet-600 hover:bg-violet-500 text-white'
-                        : 'bg-zinc-800 hover:bg-zinc-700 text-white'
+                <div
+                  className={`w-full py-2 rounded-xl text-center text-xs font-medium transition ${
+                    isSelected
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-white/[0.06] text-zinc-300'
                   }`}
                 >
-                  {isCurrent ? 'Plan Actual' : currentRole.toLowerCase() === 'founder' ? 'Incluido en Founder' : `Elegir ${plan.name}`}
-                </button>
-              </div>
+                  {isSelected ? 'Pack seleccionado' : 'Elegir este pack'}
+                </div>
+              </button>
             )
           })}
+        </div>
+
+        {/* Instrucciones de transferencia manual */}
+        <div className="rounded-2xl border border-white/[0.09] bg-black/40 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-white">
+                Activación por transferencia · {selectedPack.name} ({selectedPack.priceLabel} CLP)
+              </h3>
+              <p className="text-[11px] text-zinc-400">
+                Envía el comprobante indicando tu correo ({userEmail || 'tu cuenta'}) y activamos tus créditos al instante.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {HAS_BANK_INFO && (
+                <button
+                  type="button"
+                  onClick={handleCopy}
+                  className="px-3 py-1.5 rounded-lg border border-white/12 bg-white/[0.05] hover:bg-white/[0.1] text-xs font-medium text-zinc-100 flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? 'Copiado' : 'Copiar datos'}
+                </button>
+              )}
+              {waHref && (
+                <a
+                  href={waHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-xs font-medium text-emerald-200 flex items-center gap-1.5 transition"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  Avisar por WhatsApp
+                </a>
+              )}
+            </div>
+          </div>
+
+          {HAS_BANK_INFO ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1 text-[11px]">
+              {transferLines.slice(0, 6).map((line) => (
+                <div
+                  key={line}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06] font-mono text-zinc-200 truncate"
+                >
+                  {line}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-zinc-300 bg-white/[0.03] border border-white/[0.06] rounded-xl px-3 py-2">
+              Escríbeme por Instagram o WhatsApp indicando el <strong className="text-white">{selectedPack.name}</strong> y tu correo <strong className="font-mono text-violet-200">{userEmail}</strong> para enviarte los datos de transferencia y cargar tus {selectedPack.credits} créditos.
+            </p>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>1 canción = 1 crédito. Si un procesamiento llega a fallar en el servidor, el crédito se reembolsa automáticamente a tu saldo.</span>
         </div>
       </div>
     </div>

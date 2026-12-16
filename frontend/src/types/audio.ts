@@ -20,4 +20,9 @@ export interface UserProfile {
   id: string
   role?: string
   credits_minutes?: number
+  credits_songs?: number
+  total_purchased?: number
+  total_used?: number
+  is_admin?: boolean
+  plan_tier?: string | null
 }
