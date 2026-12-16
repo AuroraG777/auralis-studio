@@ -102,6 +102,9 @@ function stemTheme(stem: string) {
   if (s.includes("string") || s.includes("cuerda")) {
     return { hex: "#34D399", bar: "bg-emerald-400", tint: "from-emerald-500/12 via-emerald-500/[0.03] to-transparent", border: "border-emerald-400/25", label: "text-emerald-300" }
   }
+  if (s.includes("click") || s.includes("show_live")) {
+    return { hex: "#FB7185", bar: "bg-rose-400", tint: "from-rose-500/12 via-rose-500/[0.03] to-transparent", border: "border-rose-400/25", label: "text-rose-300" }
+  }
   if (s.includes("piano")) {
     return { hex: "#FBBF24", bar: "bg-amber-400", tint: "from-amber-500/12 via-amber-500/[0.03] to-transparent", border: "border-amber-400/25", label: "text-amber-300" }
   }

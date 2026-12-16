@@ -84,6 +84,121 @@ def _apply_pitch_and_tempo(src_path: Path, dst_path: Path, semitones: float, tem
             if tmp_f.exists():
                 tmp_f.unlink(missing_ok=True)
 
+def _detect_audio_meta(audio_path: Path) -> tuple[float, float, float]:
+    import numpy as np
+    import librosa
+    import soundfile as sf
+
+    duration_seconds = 0.0
+    try:
+        duration_seconds = round(float(sf.info(str(audio_path)).duration), 2)
+    except Exception:
+        pass
+
+    if duration_seconds <= 0:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path),
+            ],
+            capture_output=True, text=True,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            try:
+                duration_seconds = round(float(probe.stdout.strip()), 2)
+            except ValueError:
+                pass
+
+    try:
+        y_mono, sr = librosa.load(str(audio_path), sr=22050, duration=90)
+        if duration_seconds <= 0 and len(y_mono) > 0:
+            duration_seconds = round(len(y_mono) / sr, 2)
+        tempo, beat_frames = librosa.beat.beat_track(y=y_mono, sr=sr)
+        bpm = round(float(np.atleast_1d(tempo)[0]), 1)
+        if bpm < 40.0 or bpm > 260.0 or not np.isfinite(bpm):
+            return duration_seconds, 0.0, 0.0
+        beat_period = 60.0 / bpm
+        phase_offset = 0.0
+        if len(beat_frames) > 0:
+            first_beat = float(librosa.frames_to_time(beat_frames[0], sr=sr))
+            phase_offset = first_beat % beat_period
+        return duration_seconds, bpm, phase_offset
+    except Exception as exc:
+        print(f"⚠️ No se pudo detectar BPM/fase en {audio_path.name}: {exc}")
+        return duration_seconds, 0.0, 0.0
+
+
+def _generate_live_click_tracks(
+    inst_src: Path,
+    out_lr_flac: Path,
+    out_click_flac: Path,
+    tmp: Path,
+    bpm: float,
+    phase_offset: float = 0.0,
+    count_in: bool = False,
+):
+    import numpy as np
+    import soundfile as sf
+
+    safe_bpm = max(40.0, min(260.0, float(bpm or 120.0)))
+    beat_period = 60.0 / safe_bpm
+    start_phase = float(phase_offset) % beat_period
+
+    src_wav = tmp / "live_inst_src.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(inst_src), "-acodec", "pcm_s24le", str(src_wav)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    data, sr = sf.read(str(src_wav), dtype="float32")
+    mono_inst = np.mean(data, axis=1) if data.ndim > 1 else data
+    n_samples = len(mono_inst)
+
+    click_len = max(1, int(0.035 * sr))
+    t = np.arange(click_len, dtype=np.float32) / sr
+    hi_click = (0.75 * np.sin(2 * np.pi * 1400 * t) * np.exp(-t * 60)).astype(np.float32)
+    lo_click = (0.50 * np.sin(2 * np.pi * 900 * t) * np.exp(-t * 60)).astype(np.float32)
+
+    def _render_click(total_len: int, start_sec: float) -> np.ndarray:
+        track = np.zeros(total_len, dtype=np.float32)
+        beat = 0
+        while True:
+            pos = int(round((start_sec + beat * beat_period) * sr))
+            if pos >= total_len - click_len:
+                break
+            if pos >= 0:
+                track[pos:pos + click_len] += hi_click if beat % 4 == 0 else lo_click
+            beat += 1
+        return track
+
+    # 1) Click separado alineado a t=0 con los stems estéreo
+    click_only = _render_click(n_samples, start_phase)
+    click_wav = tmp / "click_only.wav"
+    sf.write(str(click_wav), np.column_stack([click_only, click_only]), sr, subtype="PCM_24")
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(click_wav), "-ar", "44100", "-sample_fmt", "s16", "-c:a", "flac", str(out_click_flac)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+
+    # 2) Pista Show L/R (L: instrumental mono, R: click, con conteo previo opcional)
+    lead_samples = int(round(4 * beat_period * sr)) if count_in else 0
+    lr_len = n_samples + lead_samples
+    left_inst = np.zeros(lr_len, dtype=np.float32)
+    left_inst[lead_samples:] = mono_inst
+    right_click = _render_click(lr_len, start_phase)
+
+    lr_wav = tmp / "show_lr_click.wav"
+    sf.write(str(lr_wav), np.column_stack([left_inst, right_click]), sr, subtype="PCM_24")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(lr_wav),
+            "-af", "alimiter=limit=0.95:attack=5:release=50",
+            "-ar", "44100", "-sample_fmt", "s16", "-c:a", "flac",
+            str(out_lr_flac),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+
+
 def _process_single_job(job: dict, supabase):
     import yt_dlp
     from audio_separator.separator import Separator
@@ -189,6 +304,8 @@ def _process_single_job(job: dict, supabase):
             mdxc_params={"overlap": 4, "batch_size": 4},
         )
         output_files = {}
+        live_inst_src = None
+        duration_seconds, detected_bpm, beat_phase = _detect_audio_meta(input_file)
 
         if module in ("vocal_lab", "lead_backing"):
             sep.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
@@ -221,9 +338,57 @@ def _process_single_job(job: dict, supabase):
                     output_files["lead_vocals"] = st
 
             if inst_path and inst_path.exists():
+                live_inst_src = inst_path
                 st = f"{user_id}/{job_id}/instrumental.flac"
                 upload_file(inst_path, st)
                 output_files["instrumental"] = st
+        elif module == "master_broadcast":
+            master_mode = str(params.get("master_mode") or "lufs").lower()
+            target_lufs = float(params.get("target_lufs", -14))
+            true_peak = float(params.get("true_peak", -1.0))
+
+            if master_mode == "setlist":
+                extra_paths = list(params.get("extra_paths") or [])
+                all_paths = [original_path] + extra_paths
+                for idx, spath in enumerate(all_paths, start=1):
+                    if idx == 1 and input_file.exists():
+                        raw_p = input_file
+                    else:
+                        raw_p = tmp / f"setlist_raw_{idx}{Path(spath).suffix or '.audio'}"
+                        raw_p.write_bytes(supabase.storage.from_(BUCKET).download(spath))
+                    out_flac = tmp / f"setlist_{idx:02d}.flac"
+                    af_setlist = (
+                        "silenceremove=start_periods=1:start_threshold=-45dB,"
+                        "areverse,silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
+                        f"loudnorm=I={target_lufs}:TP={true_peak}:LRA=11,"
+                        "alimiter=limit=0.95:attack=5:release=50"
+                    )
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-i", str(raw_p), "-vn", "-af", af_setlist,
+                            "-ar", "44100", "-ac", "2", "-sample_fmt", "s16", "-c:a", "flac", str(out_flac),
+                        ],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    )
+                    st = f"{user_id}/{job_id}/setlist_{idx:02d}.flac"
+                    upload_file(out_flac, st)
+                    output_files[f"setlist_{idx:02d}"] = st
+            else:
+                out_flac = tmp / f"master_{int(target_lufs)}LUFS.flac"
+                af_master = (
+                    f"loudnorm=I={target_lufs}:TP={true_peak}:LRA=11,"
+                    "alimiter=limit=0.95:attack=5:release=50"
+                )
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", str(input_file), "-vn", "-af", af_master,
+                        "-ar", "44100", "-ac", "2", "-sample_fmt", "s16", "-c:a", "flac", str(out_flac),
+                    ],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                st = f"{user_id}/{job_id}/master_{int(target_lufs)}LUFS.flac"
+                upload_file(out_flac, st)
+                output_files["master"] = st
         else:
             stem_mode = str(params.get("stem_mode") or "").lower()
             split_brass = bool(params.get("split_brass"))
@@ -254,6 +419,8 @@ def _process_single_job(job: dict, supabase):
                 st = f"{user_id}/{job_id}/vocals.flac"
                 upload_file(clean_vocals, st)
                 output_files["vocals"] = st
+            if clean_inst and clean_inst.exists():
+                live_inst_src = clean_inst
 
             # Etapa 2: Separar instrumentos sobre el instrumental sin voz (shifts=4, overlap=0.5)
             target_audio = str(clean_inst) if (clean_inst and clean_inst.exists()) else str(input_file)
@@ -385,8 +552,45 @@ def _process_single_job(job: dict, supabase):
                             output_files[norm_key] = st
 
 
+        if params.get("export_lr_click") and module != "master_broadcast":
+            try:
+                click_src = live_inst_src if (live_inst_src and live_inst_src.exists()) else input_file
+                click_dur, click_bpm, click_phase = duration_seconds, detected_bpm, beat_phase
+                if click_src != input_file:
+                    c_dur_check, c_bpm_check, c_phase_check = _detect_audio_meta(click_src)
+                    if duration_seconds > 0 and c_dur_check > 0 and abs(c_dur_check - duration_seconds) / duration_seconds > 0.02:
+                        click_dur, click_bpm, click_phase = c_dur_check, c_bpm_check, c_phase_check
+                if click_bpm <= 0:
+                    click_bpm = 120.0
+                    print("⚠️ BPM no detectado; usando 120.0 BPM por defecto para click")
+                lr_flac = tmp / "show_live_LR_click.flac"
+                click_flac = tmp / "click_track.flac"
+                _generate_live_click_tracks(
+                    click_src,
+                    lr_flac,
+                    click_flac,
+                    tmp,
+                    click_bpm,
+                    click_phase,
+                    count_in=bool(params.get("count_in_click")),
+                )
+                st_lr = f"{user_id}/{job_id}/show_live_LR_click.flac"
+                upload_file(lr_flac, st_lr)
+                output_files["show_live_LR_click"] = st_lr
+                st_ck = f"{user_id}/{job_id}/click_track.flac"
+                upload_file(click_flac, st_ck)
+                output_files["click_track"] = st_ck
+            except Exception as ex_live:
+                print(f"⚠️ Error generando pistas de click en vivo: {ex_live}")
+
+        update_payload = {"status": "completed", "output_files": output_files}
+        if duration_seconds > 0:
+            update_payload["duration_seconds"] = duration_seconds
+        if detected_bpm > 0:
+            update_payload["detected_bpm"] = detected_bpm
+
         volume.commit()
-        update_job({"status": "completed", "output_files": output_files})
+        update_job(update_payload)
         print(f"✅ Job {job_id} completado en Modal GPU: {list(output_files.keys())}")
 
     except Exception as e:

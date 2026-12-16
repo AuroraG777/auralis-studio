@@ -119,6 +119,7 @@ export function UploadPanel({
   const [tempoRate, setTempoRate] = useState(1.0)
   const [protectSubBass, setProtectSubBass] = useState(true)
   const [exportLrClick, setExportLrClick] = useState(false)
+  const [countInClick, setCountInClick] = useState(false)
   const [transcribeLyrics, setTranscribeLyrics] = useState(false)
   const [detectVocalRange, setDetectVocalRange] = useState(false)
   const [useBsRoformer, setUseBsRoformer] = useState(false)
@@ -161,7 +162,7 @@ export function UploadPanel({
       name: name.trim(),
       module,
       config: {
-        vocalMode, harmonies, semitones, tempoRate, protectSubBass, exportLrClick,
+        vocalMode, harmonies, semitones, tempoRate, protectSubBass, exportLrClick, countInClick,
         transcribeLyrics, detectVocalRange, useBsRoformer, stemMode, splitDrums, splitBrass, splitStrings,
         exportMidi, extendLoop, denoiseLevel, windFilter, dereverb, vocalPresence,
         compress, autoCutSilence, masterMode, targetLufs, truePeak,
@@ -181,6 +182,7 @@ export function UploadPanel({
     if (c.tempoRate !== undefined) setTempoRate(c.tempoRate)
     if (c.protectSubBass !== undefined) setProtectSubBass(c.protectSubBass)
     if (c.exportLrClick !== undefined) setExportLrClick(c.exportLrClick)
+    if (c.countInClick !== undefined) setCountInClick(c.countInClick)
     if (c.transcribeLyrics !== undefined) setTranscribeLyrics(c.transcribeLyrics)
     if (c.detectVocalRange !== undefined) setDetectVocalRange(c.detectVocalRange)
     if (c.useBsRoformer !== undefined) setUseBsRoformer(c.useBsRoformer)
@@ -220,6 +222,7 @@ export function UploadPanel({
         tempo_rate: tempoRate,
         protect_sub_bass: protectSubBass,
         export_lr_click: exportLrClick,
+        count_in_click: countInClick,
         transcribe_lyrics: transcribeLyrics,
         detect_vocal_range: detectVocalRange,
         use_bs_roformer: useBsRoformer,
@@ -234,6 +237,7 @@ export function UploadPanel({
         semitones,
         tempo_rate: tempoRate,
         export_lr_click: exportLrClick,
+        count_in_click: countInClick,
         export_midi: exportMidi,
         extend_loop: extendLoop,
       }
@@ -510,6 +514,21 @@ export function UploadPanel({
               onChange={setSplitStrings}
             />
 
+            <ToggleRow
+              label="Pista Show (L: Inst / R: Click)"
+              sub="Genera pista L/R + click.flac aparte (estéreo)"
+              checked={exportLrClick}
+              onChange={setExportLrClick}
+            />
+            {exportLrClick && (
+              <ToggleRow
+                label="Conteo previo (1 compás)"
+                sub="4 clicks antes de entrar (solo en L/R)"
+                checked={countInClick}
+                onChange={setCountInClick}
+              />
+            )}
+
             <div className="space-y-3 pt-1">
               <div>
                 <div className="flex justify-between text-xs mb-1.5">
@@ -547,7 +566,10 @@ export function UploadPanel({
             <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
               <ToggleRow label="Convertir melodía a MIDI (.mid)" checked={exportMidi} onChange={setExportMidi} />
               <ToggleRow label="Extender Loop x2 (Crossfade)" checked={extendLoop} onChange={setExtendLoop} />
-              <ToggleRow label="Pista Show (L: Inst / R: Click)" checked={exportLrClick} onChange={setExportLrClick} />
+              <ToggleRow label="Pista Show (L: Inst / R: Click)" sub="Genera pista L/R + click.flac aparte" checked={exportLrClick} onChange={setExportLrClick} />
+                  {exportLrClick && (
+                    <ToggleRow label="Conteo previo (1 compás)" sub="4 clicks antes de entrar (solo en L/R)" checked={countInClick} onChange={setCountInClick} />
+                  )}
             </div>
           </div>
         )}
