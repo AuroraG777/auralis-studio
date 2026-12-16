@@ -228,6 +228,20 @@ def _process_single_job(job: dict, supabase):
             dst_stem = shifted_dir / f"{stem_tag}_shifted{local_path.suffix}"
             file_to_upload = _apply_pitch_and_tempo(local_path, dst_stem, semitones_val, tempo_val)
 
+        if content_type == "audio/flac" and file_to_upload.suffix.lower() != ".flac":
+            enc_dir = tmp / "encoded_flac"
+            enc_dir.mkdir(exist_ok=True)
+            flac_out = enc_dir / f"{Path(storage_path).stem}.flac"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(file_to_upload),
+                    "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
+                    "-c:a", "flac", str(flac_out),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            file_to_upload = flac_out
+
         size_mb = file_to_upload.stat().st_size / (1024 * 1024)
         max_attempts = 3
         last_exc = None
@@ -348,6 +362,7 @@ def _process_single_job(job: dict, supabase):
         )
         output_files = {}
         live_inst_src = None
+        drums_fp = None
         duration_seconds, detected_bpm, beat_phase = _detect_audio_meta(input_file)
 
         if module in ("vocal_lab", "lead_backing"):
@@ -436,16 +451,16 @@ def _process_single_job(job: dict, supabase):
             stem_mode = str(params.get("stem_mode") or "").lower()
             split_brass = bool(params.get("split_brass"))
             split_strings = bool(params.get("split_strings"))
-            is_six = (stem_mode == "6_stems" or "6" in stem_mode) and not (split_brass or split_strings)
+            is_six = (stem_mode == "6_stems" or "6" in stem_mode)
 
             # Etapa 1 (4 y 6 stems): Aislar voz e instrumental con BS-Roformer (máxima pureza vocal)
             sep_vocal = Separator(
                 output_dir=str(out_dir),
-                output_format="FLAC",
+                output_format="WAV",
                 model_file_dir="/models",
                 normalization_threshold=0.9,
                 use_autocast=True,
-                mdxc_params={"overlap": 4, "batch_size": 4},
+                mdxc_params={"overlap": 8, "batch_size": 4},
             )
             sep_vocal.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
             stage1_files = sep_vocal.separate(str(input_file))
@@ -465,131 +480,101 @@ def _process_single_job(job: dict, supabase):
             if clean_inst and clean_inst.exists():
                 live_inst_src = clean_inst
 
-            # Etapa 2: Separar instrumentos sobre el instrumental sin voz (shifts=4, overlap=0.5)
+            # Etapa 2: Máxima calidad sobre el instrumental limpio (WAV intermedio)
             target_audio = str(clean_inst) if (clean_inst and clean_inst.exists()) else str(input_file)
-            sep_inst = Separator(
-                output_dir=str(out_dir),
-                output_format="FLAC",
-                model_file_dir="/models",
-                normalization_threshold=0.9,
-                demucs_params={"shifts": 2, "overlap": 0.25},
-            )
+            inst_dir = out_dir / "stage2"
+            inst_dir.mkdir(exist_ok=True)
+            found_stems: dict[str, Path] = {}
+
             if is_six:
-                sep_inst.load_model(model_filename="htdemucs_6s.yaml")
                 stem_keys = ("drums", "bass", "guitar", "piano", "other")
-            else:
-                sep_inst.load_model(model_filename="htdemucs_ft.yaml")
-                stem_keys = ("drums", "bass", "other")
-
-            files = sep_inst.separate(target_audio)
-            other_fp = None
-            for f in files:
-                fp = Path(f) if Path(f).is_absolute() else out_dir / f
-                low = fp.name.lower()
-                for key in stem_keys:
-                    if f"({key})" in low:
-                        if key == "other":
-                            other_fp = fp
-                            if split_brass or split_strings:
-                                continue
-                        st = f"{user_id}/{job_id}/{key}.flac"
-                        upload_file(fp, st)
-                        output_files[key] = st
-
-            if (split_brass or split_strings) and other_fp and other_fp.exists():
                 try:
-                    if split_brass and split_strings:
-                        brass_out = out_dir / "extracted_brass.flac"
-                        strings_out = out_dir / "extracted_strings.flac"
-                        rem_out = out_dir / "extracted_other.flac"
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-af", "highpass=f=650,lowpass=f=5600,pan=stereo|c0=0.72*c0+0.28*c1|c1=0.72*c1+0.28*c0,equalizer=f=2000:t=q:w=1.1:g=2.5,acompressor=threshold=-22dB:ratio=2.2:attack=8:release=90",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(brass_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-af", "highpass=f=240,lowpass=f=11500,stereotools=mlev=0.55:slev=1.45,equalizer=f=520:t=q:w=1.0:g=2.0,equalizer=f=4200:t=q:w=1.2:g=2.0",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(strings_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-af", "lowpass=f=320",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(rem_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                    elif split_brass:
-                        brass_out = out_dir / "extracted_brass.flac"
-                        strings_out = None
-                        rem_out = out_dir / "extracted_other.flac"
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-af", "highpass=f=420,lowpass=f=6800,pan=stereo|c0=0.68*c0+0.32*c1|c1=0.68*c1+0.32*c0,equalizer=f=1800:t=q:w=1.1:g=2.5,acompressor=threshold=-22dB:ratio=2.2:attack=8:release=90",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(brass_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-filter_complex", "[0:a]lowpass=f=440[low];[0:a]highpass=f=6500[hi];[low][hi]amix=inputs=2:normalize=0",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(rem_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                    else:
-                        brass_out = None
-                        strings_out = out_dir / "extracted_strings.flac"
-                        rem_out = out_dir / "extracted_other.flac"
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-af", "highpass=f=240,lowpass=f=11000,stereotools=mlev=0.80:slev=1.30,equalizer=f=520:t=q:w=1.0:g=2.0,equalizer=f=4200:t=q:w=1.2:g=2.0",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(strings_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                        subprocess.run([
-                            "ffmpeg", "-y", "-i", str(other_fp),
-                            "-af", "lowpass=f=280",
-                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
-                            str(rem_out)
-                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
-                    if brass_out and brass_out.exists():
-                        st_b = f"{user_id}/{job_id}/brass.flac"
-                        upload_file(brass_out, st_b)
-                        output_files["brass"] = st_b
-                    if strings_out and strings_out.exists():
-                        st_s = f"{user_id}/{job_id}/strings.flac"
-                        upload_file(strings_out, st_s)
-                        output_files["strings"] = st_s
-                    if rem_out and rem_out.exists():
-                        st_o = f"{user_id}/{job_id}/other.flac"
-                        upload_file(rem_out, st_o)
-                        output_files["other"] = st_o
-                    elif other_fp and other_fp.exists():
-                        st_o = f"{user_id}/{job_id}/other.flac"
-                        upload_file(other_fp, st_o)
-                        output_files["other"] = st_o
-                except Exception as ex_orch:
-                    print(f"⚠️ Error extrayendo bronces/cuerdas: {ex_orch}")
-                    if "other" not in output_files and other_fp and other_fp.exists():
-                        st_o = f"{user_id}/{job_id}/other.flac"
-                        upload_file(other_fp, st_o)
-                        output_files["other"] = st_o
-
-        if params.get("split_drums") and "drums" in output_files:
-            drums_candidates = [
-                f for f in out_dir.iterdir()
-                if f.is_file() and "(drums)" in f.name.lower()
-            ]
-            if drums_candidates:
-                sep_drums = Separator(
-                    output_dir=str(out_dir),
-                    output_format="FLAC",
+                    sep_inst = Separator(
+                        output_dir=str(inst_dir),
+                        output_format="WAV",
+                        model_file_dir="/models",
+                        normalization_threshold=0.9,
+                        use_autocast=True,
+                        mdxc_params={"overlap": 4, "batch_size": 2},
+                    )
+                    sep_inst.load_model(model_filename="BS-Roformer-SW.ckpt")
+                    volume.commit()
+                    files = sep_inst.separate(target_audio)
+                    for f in files:
+                        fp = Path(f) if Path(f).is_absolute() else inst_dir / f
+                        print(f"🎛️ Stage 2 SW output: {fp.name}")
+                        low = fp.name.lower()
+                        for key in stem_keys:
+                            if f"({key})" in low and key not in found_stems:
+                                found_stems[key] = fp
+                    if not all(k in found_stems for k in ("drums", "bass", "other")):
+                        raise RuntimeError(f"BS-Roformer-SW devolvió stems incompletos: {list(found_stems.keys())}")
+                except Exception as sw_exc:
+                    print(f"⚠️ BS-Roformer-SW falló ({type(sw_exc).__name__}: {sw_exc}); usando htdemucs_6s como respaldo")
+                    traceback.print_exc()
+                    found_stems.clear()
+                    shutil.rmtree(inst_dir, ignore_errors=True)
+                    inst_dir.mkdir(exist_ok=True)
+                    sep_inst = Separator(
+                        output_dir=str(inst_dir),
+                        output_format="WAV",
+                        model_file_dir="/models",
+                        normalization_threshold=0.9,
+                        demucs_params={"shifts": 4, "overlap": 0.5},
+                    )
+                    sep_inst.load_model(model_filename="htdemucs_6s.yaml")
+                    volume.commit()
+                    files = sep_inst.separate(target_audio)
+                    for f in files:
+                        fp = Path(f) if Path(f).is_absolute() else inst_dir / f
+                        low = fp.name.lower()
+                        for key in stem_keys:
+                            if f"({key})" in low and key not in found_stems:
+                                found_stems[key] = fp
+            else:
+                stem_keys = ("drums", "bass", "other")
+                sep_inst = Separator(
+                    output_dir=str(inst_dir),
+                    output_format="WAV",
                     model_file_dir="/models",
                     normalization_threshold=0.9,
+                    demucs_params={"shifts": 4, "overlap": 0.5},
+                )
+                sep_inst.load_model(model_filename="htdemucs_ft.yaml")
+                volume.commit()
+                files = sep_inst.separate(target_audio)
+                for f in files:
+                    fp = Path(f) if Path(f).is_absolute() else inst_dir / f
+                    low = fp.name.lower()
+                    for key in stem_keys:
+                        if f"({key})" in low and key not in found_stems:
+                            found_stems[key] = fp
+
+            for key, fp in found_stems.items():
+                if key == "drums":
+                    drums_fp = fp
+                st = f"{user_id}/{job_id}/{key}.flac"
+                upload_file(fp, st)
+                output_files[key] = st
+
+        if params.get("split_drums") and "drums" in output_files:
+            drums_src = drums_fp if (drums_fp and drums_fp.exists()) else next(
+                (f for f in out_dir.rglob("*") if f.is_file() and "(drums)" in f.name.lower()),
+                None,
+            )
+            if drums_src:
+                drums_dir = out_dir / "stage3_drums"
+                drums_dir.mkdir(exist_ok=True)
+                sep_drums = Separator(
+                    output_dir=str(drums_dir),
+                    output_format="WAV",
+                    model_file_dir="/models",
+                    normalization_threshold=0.9,
+                    use_autocast=True,
+                    mdxc_params={"overlap": 8, "batch_size": 4},
                 )
                 sep_drums.load_model(model_filename="MDX23C-DrumSep-aufr33-jarredou.ckpt")
-                drum_parts = sep_drums.separate(str(drums_candidates[0]))
+                drum_parts = sep_drums.separate(str(drums_src))
                 part_map = {
                     "kick": "kick",
                     "snare": "snare",
@@ -598,19 +583,19 @@ def _process_single_job(job: dict, supabase):
                     "hh": "hihat",
                     "hihat": "hihat",
                     "hi-hat": "hihat",
+                    "ride": "ride",
+                    "crash": "crash",
                     "cymbals": "cymbals",
-                    "ride": "cymbals",
-                    "crash": "cymbals",
                 }
                 for df in drum_parts:
-                    dfp = Path(df) if Path(df).is_absolute() else out_dir / df
+                    dfp = Path(df) if Path(df).is_absolute() else drums_dir / df
+                    print(f"🥁 DrumSep output: {dfp.name}")
                     dlow = dfp.name.lower()
                     for token, norm_key in part_map.items():
                         if f"({token})" in dlow and norm_key not in output_files:
                             st = f"{user_id}/{job_id}/{norm_key}.flac"
                             upload_file(dfp, st)
                             output_files[norm_key] = st
-
 
         if params.get("export_lr_click") and module != "master_broadcast":
             try:

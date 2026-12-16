@@ -87,7 +87,7 @@ function stemTheme(stem: string) {
   if (s.includes("vocal") || s.includes("armonia") || s.includes("voz")) {
     return { hex: "#A78BFA", bar: "bg-violet-400", tint: "from-violet-500/12 via-violet-500/[0.03] to-transparent", border: "border-violet-400/25", label: "text-violet-300" }
   }
-  if (s.includes("drum") || s.includes("kick") || s.includes("snare") || s.includes("hihat") || s.includes("cymbal") || s.includes("tom")) {
+  if (s.includes("drum") || s.includes("kick") || s.includes("snare") || s.includes("hihat") || s.includes("cymbal") || s.includes("ride") || s.includes("crash") || s.includes("tom")) {
     return { hex: "#22D3EE", bar: "bg-cyan-400", tint: "from-cyan-500/12 via-cyan-500/[0.03] to-transparent", border: "border-cyan-400/25", label: "text-cyan-300" }
   }
   if (s.includes("bass")) {
