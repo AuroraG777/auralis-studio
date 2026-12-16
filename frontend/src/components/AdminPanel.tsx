@@ -329,6 +329,16 @@ export function AdminPanel({ onBalanceChanged }: { onBalanceChanged?: () => void
         {/* TAB 1: Usuarios */}
         {data && subTab === 'users' && (
           <div className="space-y-2.5">
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-2.5 text-[11px] text-zinc-300 space-y-1">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span><strong className="text-zinc-100">FREE:</strong> rol por defecto (0 créditos).</span>
+                <span><strong className="text-violet-200">PRO:</strong> etiqueta de cliente frecuente/estudio; usa las mismas herramientas y <strong>sí descuenta créditos</strong> (no da uso infinito ni acceso Admin).</span>
+                <span><strong className="text-emerald-300">FOUNDER:</strong> exclusivo de tu cuenta.</span>
+              </div>
+              <div className="text-zinc-400">
+                Referencia rápida de packs: <strong className="text-zinc-200">+5</strong> Inicial ($3.990) · <strong className="text-zinc-200">+10</strong> Estudio ($6.990) · <strong className="text-zinc-200">+25</strong> Banda ($14.990) — sin vencimiento, 1 canción = 1 crédito.
+              </div>
+            </div>
             {data.users.map((u) => {
               const isBusy = busyUserId === u.id
               const customVal = parseInt(customByUser[u.id] || '', 10)
@@ -419,6 +429,14 @@ export function AdminPanel({ onBalanceChanged }: { onBalanceChanged?: () => void
                           className="px-2.5 py-1.5 rounded-lg border border-violet-400/45 bg-violet-500/20 hover:bg-violet-500/30 disabled:opacity-50 text-xs font-mono font-semibold text-violet-100 cursor-pointer transition"
                         >
                           +10
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => adjustCredits(u, 25, 'purchase', 'pack_25')}
+                          className="px-2.5 py-1.5 rounded-lg border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-xs font-mono font-semibold text-cyan-100 cursor-pointer transition"
+                        >
+                          +25
                         </button>
                         <button
                           type="button"

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { X, Check, Copy, MessageCircle, Sparkles, Coins, ShieldCheck } from 'lucide-react'
+import { X, Check, Copy, MessageCircle, Sparkles, Coins, ShieldCheck, Crown, Info } from 'lucide-react'
 
 interface PricingModalProps {
   open: boolean
@@ -9,7 +9,6 @@ interface PricingModalProps {
   onClose: () => void
 }
 
-// Ajusta precios o cantidades aquí cuando quieras
 const CREDIT_PACKS = [
   {
     id: 'pack_5',
@@ -71,7 +70,10 @@ export function PricingModal({ open, currentRole, creditsSongs, userEmail, onClo
   if (!open) return null
 
   const selectedPack = CREDIT_PACKS.find((p) => p.id === selectedPackId) || CREDIT_PACKS[1]
-  const isFounder = currentRole.toLowerCase() === 'founder'
+  const roleLower = currentRole.toLowerCase()
+  const isFounder = roleLower === 'founder'
+  const isPro = roleLower === 'pro'
+  const roleLabel = isFounder ? 'FOUNDER' : isPro ? 'PRO' : 'FREE'
 
   const transferLines = [
     BANK_HOLDER && `Nombre: ${BANK_HOLDER}`,
@@ -117,21 +119,34 @@ export function PricingModal({ open, currentRole, creditsSongs, userEmail, onClo
           <X className="w-5 h-5" />
         </button>
 
-        <div className="space-y-1 pr-10">
+        <div className="space-y-1.5 pr-10">
           <div className="flex items-center gap-2 text-violet-400 text-[11px] font-medium uppercase tracking-wider">
             <Sparkles className="w-3.5 h-3.5" /> Créditos Auralis Studio · Beta
           </div>
           <h2 className="text-xl sm:text-2xl font-bold text-white">Recarga créditos por canción</h2>
-          <p className="text-xs text-zinc-400 flex flex-wrap items-center gap-2">
+          <div className="text-xs text-zinc-400 flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
+                isFounder
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                  : isPro
+                    ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                    : 'border-white/12 bg-white/[0.05] text-zinc-300'
+              }`}
+            >
+              {isFounder && <Crown className="w-3 h-3 text-amber-400" />}
+              Plan {roleLabel}
+            </span>
+            <span className="text-zinc-600">•</span>
             <span>
               Saldo actual:{' '}
               <strong className={isFounder ? 'text-emerald-400' : creditsSongs > 0 ? 'text-violet-300' : 'text-amber-300'}>
-                {isFounder ? 'Founder · Ilimitado' : `${creditsSongs} ${creditsSongs === 1 ? 'crédito' : 'créditos'}`}
+                {isFounder ? 'Ilimitado' : `${creditsSongs} ${creditsSongs === 1 ? 'crédito' : 'créditos'}`}
               </strong>
             </span>
             <span className="text-zinc-600">•</span>
-            <span>Sin suscripción ni vencimiento</span>
-          </p>
+            <span>Sin suscripción mensual ni vencimiento</span>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
@@ -193,7 +208,6 @@ export function PricingModal({ open, currentRole, creditsSongs, userEmail, onClo
           })}
         </div>
 
-        {/* Instrucciones de transferencia manual */}
         <div className="rounded-2xl border border-white/[0.09] bg-black/40 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -247,9 +261,42 @@ export function PricingModal({ open, currentRole, creditsSongs, userEmail, onClo
           )}
         </div>
 
+        <div className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-4 space-y-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+            <Info className="w-4 h-4 text-violet-300 shrink-0" />
+            Cómo funcionan los créditos y los planes en la beta
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px] text-zinc-300 leading-relaxed">
+            <div className="space-y-1">
+              <div className="font-semibold text-white">1 canción procesada = 1 crédito</div>
+              <p className="text-zinc-400">
+                El crédito se descuenta al iniciar el procesamiento y da acceso a todos los módulos (Vocal Lab, 6 Stems Pro · SW, DrumSep 6 piezas y Pista Show L/R). Los créditos no vencen.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <div className="font-semibold text-white">Plan FREE y Plan PRO</div>
+              <p className="text-zinc-400">
+                Toda cuenta nueva parte en <strong className="text-zinc-200">FREE</strong> con 0 créditos. En esta etapa beta, tanto <strong className="text-zinc-200">FREE</strong> como <strong className="text-violet-200">PRO</strong> acceden a las mismas herramientas usando su saldo de créditos; <strong className="text-violet-200">PRO</strong> distingue a usuarios frecuentes o de estudio.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <div className="font-semibold text-white">Mezcla y descargas sin costo extra</div>
+              <p className="text-zinc-400">
+                Una vez procesada una canción, puedes abrir el Mixer, mover el EQ, tono o tempo en vivo y descargar stems, mezcla o ZIP en MP3, WAV o FLAC las veces que quieras sin gastar más créditos.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <div className="font-semibold text-white">Reembolsos y respaldo de tus archivos</div>
+              <p className="text-zinc-400">
+                Si un trabajo falla en el servidor, el crédito vuelve solo a tu saldo. Recuerda descargar tus stems al terminar, ya que los archivos antiguos pueden limpiarse para liberar espacio.
+              </p>
+            </div>
+          </div>
+        </div>
+
         <div className="flex items-center gap-2 text-[11px] text-zinc-400">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>1 canción = 1 crédito. Si un procesamiento llega a fallar en el servidor, el crédito se reembolsa automáticamente a tu saldo.</span>
+          <span>Cobro manual por transferencia durante la beta: sin renovación automática ni cargos sorpresa.</span>
         </div>
       </div>
     </div>
