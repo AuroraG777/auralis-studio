@@ -18,6 +18,7 @@ interface UploadPanelProps {
   ) => Promise<void>
   onUrlJobCreated?: () => void
   uploading: boolean
+  userEmail?: string | null
 }
 
 interface CustomPreset {
@@ -96,13 +97,12 @@ function ToggleRow({
   )
 }
 
+const YOUTUBE_ALLOWED_EMAILS = ["auroragc21@gmail.com"]
+
 export function UploadPanel({
-  module,
-  onModuleChange,
-  onProcess,
-  onUrlJobCreated,
-  uploading,
+  module, onModuleChange, onProcess, onUrlJobCreated, uploading, userEmail,
 }: UploadPanelProps) {
+  const canUseYoutube = YOUTUBE_ALLOWED_EMAILS.includes((userEmail || "").toLowerCase())
   const [sourceMode, setSourceMode] = useState<'file' | 'youtube'>('file')
   const [youtubeUrl, setYoutubeUrl] = useState('')
   const [ytQuality, setYtQuality] = useState('wav')
@@ -338,7 +338,8 @@ export function UploadPanel({
         </div>
       )}
 
-      {/* Selector Archivo vs YouTube */}
+      {/* Selector Archivo vs YouTube (solo usuarios autorizados) */}
+      {canUseYoutube && (
       <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-black/45 border border-white/[0.07]">
         <button
           type="button"
@@ -363,6 +364,7 @@ export function UploadPanel({
           <Link2 className="w-3.5 h-3.5" /> YouTube URL
         </button>
       </div>
+      )}
 
       {/* Zona de Carga */}
       {sourceMode === 'file' ? (

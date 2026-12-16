@@ -450,6 +450,24 @@ interface TrackAudioNode {
   analyser: AnalyserNode
 }
 
+const EQ_BANDS = [
+  { freq: 60, label: "60Hz" },
+  { freq: 230, label: "230Hz" },
+  { freq: 910, label: "910Hz" },
+  { freq: 3600, label: "3.6kHz" },
+  { freq: 8000, label: "8kHz" },
+  { freq: 14000, label: "14kHz" },
+]
+
+const EQ_PRESETS: Record<string, { label: string; gains: number[] }> = {
+  flat: { label: "Plano", gains: [0, 0, 0, 0, 0, 0] },
+  vocal: { label: "Vocal Boost", gains: [-2, 0, 3, 4, 2, 1] },
+  bass: { label: "Bass Boost", gains: [6, 4, 0, -1, 0, 1] },
+  karaoke: { label: "Karaoke / Brillo", gains: [-1, 1, 2, 4, 4, 3] },
+  warm: { label: "Cálido", gains: [3, 2, 1, -1, -2, -1] },
+  pop: { label: "Pop / Punch", gains: [3, 1, -1, 2, 3, 2] },
+}
+
 export function Mixer({ job }: { job: AudioJob }) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -483,6 +501,11 @@ export function Mixer({ job }: { job: AudioJob }) {
   const masterGainRef = useRef<GainNode | null>(null)
   const masterAnalyserRef = useRef<AnalyserNode | null>(null)
   const pitchShiftRef = useRef<Tone.PitchShift | null>(null)
+  const eqNodesRef = useRef<BiquadFilterNode[]>([])
+  const [eqOpen, setEqOpen] = useState(false)
+  const [eqEnabled, setEqEnabled] = useState(true)
+  const [eqPreset, setEqPreset] = useState<string>("flat")
+  const [eqGains, setEqGains] = useState<number[]>([0, 0, 0, 0, 0, 0])
   const metroCtxRef = useRef<AudioContext | null>(null)
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
@@ -499,6 +522,26 @@ export function Mixer({ job }: { job: AudioJob }) {
   const lyrics = (job.parameters?.lyrics as { start: number; end: number; text: string }[] | undefined) || []
   const vocalRange = job.parameters?.vocal_range as { min_note: string; max_note: string; suggestion: string } | undefined
 
+  useEffect(() => {
+    eqNodesRef.current.forEach((node, idx) => {
+      node.gain.value = eqEnabled ? (eqGains[idx] ?? 0) : 0
+    })
+  }, [eqGains, eqEnabled])
+
+  const applyEqPreset = (key: string) => {
+    const preset = EQ_PRESETS[key]
+    if (!preset) return
+    setEqPreset(key)
+    setEqGains([...preset.gains])
+    setEqEnabled(true)
+  }
+
+  const updateEqBand = (idx: number, val: number) => {
+    setEqPreset("custom")
+    setEqEnabled(true)
+    setEqGains((prev) => prev.map((g, i) => (i === idx ? val : g)))
+  }
+
   const attachWebAudioNodes = () => {
     try {
       if (!playCtxRef.current) {
@@ -514,13 +557,26 @@ export function Mixer({ job }: { job: AudioJob }) {
           feedback: 0,
           wet: liveSemitones === 0 ? 0 : 1,
         })
+        const eqFilters = EQ_BANDS.map((band, idx) => {
+          const f = ctx.createBiquadFilter()
+          f.type = idx === 0 ? "lowshelf" : idx === EQ_BANDS.length - 1 ? "highshelf" : "peaking"
+          f.frequency.value = band.freq
+          if (f.type === "peaking") f.Q.value = 1.2
+          f.gain.value = eqEnabled ? eqGains[idx] : 0
+          return f
+        })
         Tone.connect(mGain, shifter)
-        Tone.connect(shifter, mAnalyser)
+        Tone.connect(shifter, eqFilters[0])
+        for (let i = 0; i < eqFilters.length - 1; i++) {
+          eqFilters[i].connect(eqFilters[i + 1])
+        }
+        eqFilters[eqFilters.length - 1].connect(mAnalyser)
         mAnalyser.connect(ctx.destination)
         playCtxRef.current = ctx
         masterGainRef.current = mGain
         masterAnalyserRef.current = mAnalyser
         pitchShiftRef.current = shifter
+        eqNodesRef.current = eqFilters
       }
       const ctx = playCtxRef.current
       const mGain = masterGainRef.current
@@ -965,7 +1021,18 @@ export function Mixer({ job }: { job: AudioJob }) {
             />
           </div>
 
-          <div className="md:col-span-2 flex justify-end">
+          <div className="md:col-span-2 flex items-center justify-end gap-1.5 whitespace-nowrap">
+            <button
+              type="button"
+              onClick={() => setEqOpen((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer transition ${
+                eqOpen || (eqEnabled && eqPreset !== "flat")
+                  ? "border-violet-400/50 bg-violet-500/20 text-violet-200"
+                  : "border-white/10 bg-black/40 hover:bg-white/[0.08] text-zinc-300 hover:text-white"
+              }`}
+            >
+              EQ {eqEnabled ? (eqPreset === "custom" ? "Custom" : EQ_PRESETS[eqPreset]?.label || "ON") : "OFF"}
+            </button>
             <button
               type="button"
               onClick={() => { setLiveSemitones(0); setLiveTempo(1.0) }}
@@ -976,6 +1043,76 @@ export function Mixer({ job }: { job: AudioJob }) {
               <RotateCcw className="w-3 h-3" /> Reset
             </button>
           </div>
+
+          {eqOpen && (
+            <div className="md:col-span-12 mt-2 pt-3 border-t border-white/[0.07] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {Object.entries(EQ_PRESETS).map(([key, p]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => applyEqPreset(key)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                        eqEnabled && eqPreset === key
+                          ? "bg-violet-500/25 border-violet-400/50 text-violet-100"
+                          : "bg-black/40 border-white/10 text-zinc-400 hover:text-zinc-200 hover:border-white/20"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                  {eqPreset === "custom" && (
+                    <span className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-fuchsia-500/20 border border-fuchsia-400/40 text-fuchsia-200">
+                      Personalizado
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEqEnabled((v) => !v)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer transition ${
+                      eqEnabled
+                        ? "bg-emerald-500/20 border-emerald-400/40 text-emerald-200"
+                        : "bg-black/40 border-white/10 text-zinc-400"
+                    }`}
+                  >
+                    {eqEnabled ? "EQ ON" : "BYPASS"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyEqPreset("flat")}
+                    className="px-2 py-1 rounded-lg text-[11px] bg-black/40 border border-white/10 text-zinc-400 hover:text-white cursor-pointer transition"
+                  >
+                    Reset EQ
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
+                {EQ_BANDS.map((band, idx) => (
+                  <div key={band.freq} className="p-2.5 rounded-xl bg-black/40 border border-white/[0.06] space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-mono">
+                      <span className="text-zinc-400">{band.label}</span>
+                      <span className={eqGains[idx] === 0 ? "text-zinc-500" : eqGains[idx] > 0 ? "text-emerald-300" : "text-amber-300"}>
+                        {eqGains[idx] > 0 ? `+${eqGains[idx]}` : eqGains[idx]} dB
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-12}
+                      max={12}
+                      step={1}
+                      value={eqGains[idx]}
+                      onChange={(e) => updateEqBand(idx, Number(e.target.value))}
+                      className="w-full auralis-slider"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {liveSemitones !== 0 && (
             <div className="md:col-span-12 rounded-lg border border-violet-400/25 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200 flex flex-wrap items-center justify-between gap-2">

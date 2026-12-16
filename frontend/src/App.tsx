@@ -258,6 +258,7 @@ export default function App() {
               onProcess={handleProcess}
               onUrlJobCreated={() => loadJobs(session.user.id)}
               uploading={uploading}
+              userEmail={session.user.email}
             />
             <JobHistory
               jobs={jobs}
