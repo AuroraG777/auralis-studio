@@ -8,7 +8,7 @@ import {
   Activity, Guitar, FileAudio, Subtitles, AlignLeft, RotateCcw,
 } from "lucide-react"
 import type { AudioJob } from "../types/audio"
-import { exportCustomMixWav, type ExportFormat } from "../utils/audioExport"
+import { exportCustomMixWav, exportSingleStem, type ExportFormat } from "../utils/audioExport"
 
 const peaksCache = new Map<string, number[]>()
 let sharedDecodeCtx: AudioContext | null = null
@@ -458,6 +458,7 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [liveSemitones, setLiveSemitones] = useState<number>(0)
   const [liveTempo, setLiveTempo] = useState<number>(1.0)
   const [exportFormat, setExportFormat] = useState<ExportFormat>("mp3")
+  const [downloadingStem, setDownloadingStem] = useState<string | null>(null)
 
   const [volumes, setVolumes] = useState<Record<string, number>>({})
   const [pans, setPans] = useState<Record<string, number>>({})
@@ -780,11 +781,23 @@ export function Mixer({ job }: { job: AudioJob }) {
     if (!stems.length) return
     setExporting(true)
     try {
-      await exportCustomMixWav(stems, volumes, muted, soloed, job.title, exportFormat)
+      await exportCustomMixWav(stems, volumes, muted, soloed, job.title, exportFormat, liveSemitones, liveTempo)
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : "No se pudo exportar la mezcla.")
     } finally {
       setExporting(false)
+    }
+  }
+
+  const handleStemExport = async (stemName: string, url: string) => {
+    if (downloadingStem) return
+    setDownloadingStem(stemName)
+    try {
+      await exportSingleStem(stemName, url, dawPrefix, exportFormat, liveSemitones, liveTempo)
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "No se pudo descargar la pista.")
+    } finally {
+      setDownloadingStem(null)
     }
   }
 
@@ -1204,16 +1217,19 @@ export function Mixer({ job }: { job: AudioJob }) {
                               >
                                 M
                               </button>
-                              <a
-                                href={url}
-                                download={`${dawPrefix}_${stem}.flac`}
-                                target="_blank"
-                                rel="noreferrer"
-                                title={`Descargar solo ${stem}.flac`}
-                                className="w-6 h-6 rounded-md border border-white/12 bg-black/45 hover:border-violet-400/60 hover:bg-violet-500/20 text-zinc-300 hover:text-white flex items-center justify-center transition"
+                              <button
+                                type="button"
+                                onClick={() => handleStemExport(stem, url)}
+                                disabled={downloadingStem !== null}
+                                title={`Descargar solo ${stem}.${exportFormat}`}
+                                className="w-6 h-6 rounded-md border border-white/12 bg-black/45 hover:border-violet-400/60 hover:bg-violet-500/20 disabled:opacity-50 text-zinc-300 hover:text-white flex items-center justify-center transition cursor-pointer"
                               >
-                                <Download className="w-3 h-3" />
-                              </a>
+                                {downloadingStem === stem ? (
+                                  <Loader2 className="w-3 h-3 animate-spin text-violet-300" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
+                              </button>
                             </div>
                           </div>
                         </div>

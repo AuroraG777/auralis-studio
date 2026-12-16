@@ -1,3 +1,4 @@
+import * as Tone from "tone"
 import { Mp3Encoder } from "@breezystack/lamejs"
 
 export type ExportFormat = "wav" | "mp3"
@@ -80,13 +81,75 @@ function encodeMp3(buffer: AudioBuffer, kbps = 320): Blob {
   return new Blob(mp3Data, { type: "audio/mpeg" })
 }
 
+function triggerDownload(blob: Blob, downloadName: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = downloadName
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+async function renderMixBuffer(
+  decoded: { name: string; buffer: AudioBuffer; gain: number }[],
+  livePitch = 0,
+  liveTempo = 1.0
+): Promise<AudioBuffer> {
+  const sampleRate = decoded[0].buffer.sampleRate
+  const maxDuration = Math.max(...decoded.map((d) => d.buffer.duration))
+  const needsLiveFx = Math.abs(livePitch) > 1e-4 || Math.abs(liveTempo - 1.0) > 1e-4
+
+  if (!needsLiveFx) {
+    const maxLength = Math.max(...decoded.map((d) => d.buffer.length))
+    const offline = new OfflineAudioContext(2, maxLength, sampleRate)
+    for (const { buffer, gain: g } of decoded) {
+      const source = offline.createBufferSource()
+      source.buffer = buffer
+      const gainNode = offline.createGain()
+      gainNode.gain.value = g
+      source.connect(gainNode)
+      gainNode.connect(offline.destination)
+      source.start(0)
+    }
+    return offline.startRendering()
+  }
+
+  const safeTempo = Math.max(0.5, Math.min(2.0, liveTempo))
+  const outDuration = maxDuration / safeTempo + 0.15
+  const toneBuffer = await Tone.Offline(({ destination }) => {
+    const pitchNode = new Tone.PitchShift({
+      pitch: livePitch,
+      windowSize: 0.1,
+      delayTime: 0,
+      feedback: 0,
+      wet: Math.abs(livePitch) > 1e-4 ? 1 : 0,
+    }).connect(destination)
+
+    for (const { buffer, gain: g } of decoded) {
+      const player = new Tone.Player(buffer)
+      player.playbackRate = safeTempo
+      const gainNode = new Tone.Gain(g).connect(pitchNode)
+      player.connect(gainNode)
+      player.start(0)
+    }
+  }, outDuration, 2, sampleRate)
+
+  const raw = toneBuffer.get()
+  if (!raw) throw new Error("Error al renderizar el audio con efectos en vivo.")
+  return raw
+}
+
 export async function exportCustomMixWav(
   stems: [string, string][],
   volumes: Record<string, number>,
   muted: Record<string, boolean>,
   soloed: Record<string, boolean>,
   filename: string,
-  format: ExportFormat = "wav"
+  format: ExportFormat = "wav",
+  livePitch = 0,
+  liveTempo = 1.0
 ) {
   const anySolo = Object.values(soloed).some(Boolean)
   const activeStems = stems.filter(([name]) => {
@@ -100,42 +163,45 @@ export async function exportCustomMixWav(
   }
 
   const decodeCtx = new AudioContext()
-  const decoded: { name: string; buffer: AudioBuffer }[] = []
+  const decoded: { name: string; buffer: AudioBuffer; gain: number }[] = []
 
   try {
     for (const [name, url] of activeStems) {
       const res = await fetch(url)
       const arr = await res.arrayBuffer()
       const audioBuffer = await decodeCtx.decodeAudioData(arr)
-      decoded.push({ name, buffer: audioBuffer })
+      decoded.push({ name, buffer: audioBuffer, gain: volumes[name] ?? 1 })
     }
   } finally {
     await decodeCtx.close()
   }
 
-  const sampleRate = decoded[0].buffer.sampleRate
-  const maxLength = Math.max(...decoded.map((d) => d.buffer.length))
-  const offline = new OfflineAudioContext(2, maxLength, sampleRate)
+  const rendered = await renderMixBuffer(decoded, livePitch, liveTempo)
+  const blob = format === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
+  const pitchTag = Math.abs(livePitch) > 1e-4 ? `_${livePitch > 0 ? "+" : ""}${livePitch}st` : ""
+  triggerDownload(blob, `${filename.replace(/\.[^/.]+$/, "")}_auralis_mix${pitchTag}.${format}`)
+}
 
-  for (const { name, buffer } of decoded) {
-    const source = offline.createBufferSource()
-    source.buffer = buffer
-    const gain = offline.createGain()
-    gain.gain.value = volumes[name] ?? 1
-    source.connect(gain)
-    gain.connect(offline.destination)
-    source.start(0)
+export async function exportSingleStem(
+  stemName: string,
+  url: string,
+  prefix: string,
+  format: ExportFormat = "mp3",
+  livePitch = 0,
+  liveTempo = 1.0
+) {
+  const decodeCtx = new AudioContext()
+  let audioBuffer: AudioBuffer
+  try {
+    const res = await fetch(url)
+    const arr = await res.arrayBuffer()
+    audioBuffer = await decodeCtx.decodeAudioData(arr)
+  } finally {
+    await decodeCtx.close()
   }
 
-  const rendered = await offline.startRendering()
+  const rendered = await renderMixBuffer([{ name: stemName, buffer: audioBuffer, gain: 1 }], livePitch, liveTempo)
   const blob = format === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
-
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement("a")
-  a.href = url
-  a.download = `${filename.replace(/\.[^/.]+$/, "")}_auralis_mix.${format}`
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
+  const pitchTag = Math.abs(livePitch) > 1e-4 ? `_${livePitch > 0 ? "+" : ""}${livePitch}st` : ""
+  triggerDownload(blob, `${prefix}_${stemName}${pitchTag}.${format}`)
 }

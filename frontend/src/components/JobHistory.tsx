@@ -53,6 +53,16 @@ export function JobHistory({ jobs, selectedJobId, onSelect, onDelete }: JobHisto
                     <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300">
                       {MODULE_LABELS[job.module] || job.module}
                     </span>
+                    {Number(job.parameters?.semitones || 0) !== 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-400/30 font-mono font-semibold">
+                        {Number(job.parameters?.semitones) > 0 ? `+${job.parameters?.semitones}` : job.parameters?.semitones} st
+                      </span>
+                    )}
+                    {job.created_at && (
+                      <span className="text-zinc-500 font-mono">
+                        {new Date(job.created_at).toLocaleString("es-CL", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
+                      </span>
+                    )}
                     {job.detected_bpm && <span>{job.detected_bpm} BPM</span>}
                     {job.detected_key && <span>{job.detected_key}</span>}
                   </div>
