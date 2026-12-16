@@ -214,6 +214,10 @@ def _process_single_job(job: dict, supabase):
         supabase.table("audio_jobs").update(fields).eq("id", job_id).execute()
 
     def upload_file(local_path: Path, storage_path: str, content_type: str = "audio/flac"):
+        import time
+        from urllib.parse import quote
+        import httpx
+
         semitones_val = float(params.get("semitones") or 0)
         tempo_val = float(params.get("tempo_rate") or 1.0)
         file_to_upload = local_path
@@ -223,12 +227,51 @@ def _process_single_job(job: dict, supabase):
             stem_tag = Path(storage_path).stem
             dst_stem = shifted_dir / f"{stem_tag}_shifted{local_path.suffix}"
             file_to_upload = _apply_pitch_and_tempo(local_path, dst_stem, semitones_val, tempo_val)
-        with open(file_to_upload, "rb") as f:
-            supabase.storage.from_(BUCKET).upload(
-                path=storage_path,
-                file=f,
-                file_options={"content-type": content_type, "upsert": "true"},
-            )
+
+        size_mb = file_to_upload.stat().st_size / (1024 * 1024)
+        max_attempts = 3
+        last_exc = None
+
+        for attempt in range(1, max_attempts + 1):
+            t0 = time.monotonic()
+            try:
+                with open(file_to_upload, "rb") as f:
+                    supabase.storage.from_(BUCKET).upload(
+                        path=storage_path,
+                        file=f,
+                        file_options={"content-type": content_type, "upsert": "true"},
+                    )
+                print(f"☁️ Subido {storage_path} ({size_mb:.1f} MB) en {time.monotonic() - t0:.1f}s")
+                return
+            except Exception as exc:
+                last_exc = exc
+                print(f"⚠️ Fallo subiendo {storage_path} ({size_mb:.1f} MB), intento {attempt}/{max_attempts}: {type(exc).__name__}: {exc}")
+                if attempt < max_attempts:
+                    time.sleep(2 * attempt)
+
+        # Respaldo directo con httpx si el SDK agota el tiempo
+        try:
+            url = f"{os.environ['SUPABASE_URL'].rstrip('/')}/storage/v1/object/{BUCKET}/{quote(storage_path, safe='/')}"
+            headers = {
+                "Authorization": f"Bearer {os.environ['SUPABASE_SERVICE_KEY']}",
+                "apikey": os.environ["SUPABASE_SERVICE_KEY"],
+                "Content-Type": content_type,
+                "x-upsert": "true",
+            }
+            timeout = httpx.Timeout(connect=30.0, read=180.0, write=300.0, pool=30.0)
+            t0 = time.monotonic()
+            data_bytes = file_to_upload.read_bytes()
+            resp = httpx.post(url, content=data_bytes, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            print(f"☁️ Subido vía httpx fallback {storage_path} ({size_mb:.1f} MB) en {time.monotonic() - t0:.1f}s")
+            return
+        except Exception as fallback_exc:
+            print(f"❌ Fallback httpx falló en {storage_path} ({size_mb:.1f} MB): {type(fallback_exc).__name__}: {fallback_exc}")
+            raise RuntimeError(
+                f"Upload falló en {storage_path} ({size_mb:.1f} MB): "
+                f"{type(last_exc).__name__}: {last_exc} | "
+                f"fallback: {type(fallback_exc).__name__}: {fallback_exc}"
+            ) from fallback_exc
 
     tmp = Path(tempfile.mkdtemp(prefix=f"auralis_{job_id}_"))
     try:
@@ -447,6 +490,8 @@ def _process_single_job(job: dict, supabase):
                     if f"({key})" in low:
                         if key == "other":
                             other_fp = fp
+                            if split_brass or split_strings:
+                                continue
                         st = f"{user_id}/{job_id}/{key}.flac"
                         upload_file(fp, st)
                         output_files[key] = st
@@ -460,16 +505,19 @@ def _process_single_job(job: dict, supabase):
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-af", "highpass=f=650,lowpass=f=5600,pan=stereo|c0=0.72*c0+0.28*c1|c1=0.72*c1+0.28*c0,equalizer=f=2000:t=q:w=1.1:g=2.5,acompressor=threshold=-22dB:ratio=2.2:attack=8:release=90",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(brass_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-af", "highpass=f=240,lowpass=f=11500,stereotools=mlev=0.55:slev=1.45,equalizer=f=520:t=q:w=1.0:g=2.0,equalizer=f=4200:t=q:w=1.2:g=2.0",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(strings_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-af", "lowpass=f=320",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(rem_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     elif split_brass:
@@ -479,11 +527,13 @@ def _process_single_job(job: dict, supabase):
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-af", "highpass=f=420,lowpass=f=6800,pan=stereo|c0=0.68*c0+0.32*c1|c1=0.68*c1+0.32*c0,equalizer=f=1800:t=q:w=1.1:g=2.5,acompressor=threshold=-22dB:ratio=2.2:attack=8:release=90",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(brass_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-filter_complex", "[0:a]lowpass=f=440[low];[0:a]highpass=f=6500[hi];[low][hi]amix=inputs=2:normalize=0",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(rem_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     else:
@@ -493,11 +543,13 @@ def _process_single_job(job: dict, supabase):
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-af", "highpass=f=240,lowpass=f=11000,stereotools=mlev=0.80:slev=1.30,equalizer=f=520:t=q:w=1.0:g=2.0,equalizer=f=4200:t=q:w=1.2:g=2.0",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(strings_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                         subprocess.run([
                             "ffmpeg", "-y", "-i", str(other_fp),
                             "-af", "lowpass=f=280",
+                            "-ar", "44100", "-sample_fmt", "s16", "-compression_level", "5",
                             str(rem_out)
                         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
@@ -513,8 +565,16 @@ def _process_single_job(job: dict, supabase):
                         st_o = f"{user_id}/{job_id}/other.flac"
                         upload_file(rem_out, st_o)
                         output_files["other"] = st_o
+                    elif other_fp and other_fp.exists():
+                        st_o = f"{user_id}/{job_id}/other.flac"
+                        upload_file(other_fp, st_o)
+                        output_files["other"] = st_o
                 except Exception as ex_orch:
                     print(f"⚠️ Error extrayendo bronces/cuerdas: {ex_orch}")
+                    if "other" not in output_files and other_fp and other_fp.exists():
+                        st_o = f"{user_id}/{job_id}/other.flac"
+                        upload_file(other_fp, st_o)
+                        output_files["other"] = st_o
 
         if params.get("split_drums") and "drums" in output_files:
             drums_candidates = [
@@ -610,12 +670,38 @@ def _process_single_job(job: dict, supabase):
     secrets=[modal.Secret.from_name("auralis-secrets")],
 )
 def run_gpu_worker():
+    import httpx
     from supabase import create_client
 
-    supabase = create_client(
-        os.environ["SUPABASE_URL"],
-        os.environ["SUPABASE_SERVICE_KEY"],
-    )
+    supabase_url = os.environ["SUPABASE_URL"]
+    supabase_key = os.environ["SUPABASE_SERVICE_KEY"]
+    storage_timeout = httpx.Timeout(connect=30.0, read=180.0, write=300.0, pool=30.0)
+    try:
+        from supabase import ClientOptions
+        supabase = create_client(
+            supabase_url,
+            supabase_key,
+            options=ClientOptions(storage_client_timeout=300),
+        )
+    except Exception:
+        try:
+            from supabase.lib.client_options import SyncClientOptions
+            supabase = create_client(
+                supabase_url,
+                supabase_key,
+                options=SyncClientOptions(storage_client_timeout=300),
+            )
+        except Exception:
+            supabase = create_client(supabase_url, supabase_key)
+
+    for attr in ("_client", "session"):
+        http_client = getattr(getattr(supabase, "storage", None), attr, None)
+        if http_client is not None and hasattr(http_client, "timeout"):
+            try:
+                http_client.timeout = storage_timeout
+            except Exception:
+                pass
+
     res = (
         supabase.table("audio_jobs")
         .select("*")
