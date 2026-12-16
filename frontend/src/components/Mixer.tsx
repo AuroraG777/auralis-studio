@@ -852,6 +852,11 @@ export function Mixer({ job }: { job: AudioJob }) {
           >
             {job.status === "completed" ? "Separación Completa" : job.status}
           </span>
+          {Number(job.parameters?.semitones || 0) !== 0 && (
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border bg-violet-500/20 text-violet-200 border-violet-400/35">
+              Procesado en {Number(job.parameters?.semitones) > 0 ? `+${job.parameters?.semitones}` : job.parameters?.semitones} st
+            </span>
+          )}
         </div>
 
         {job.status === "completed" && (

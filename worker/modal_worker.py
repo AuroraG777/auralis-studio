@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import tempfile
 import traceback
 from pathlib import Path
@@ -9,7 +10,7 @@ app = modal.App("auralis-studio-worker")
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("ffmpeg", "curl", "unzip")
+    .apt_install("ffmpeg", "curl", "unzip", "rubberband-cli")
     .run_commands("curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh")
     .pip_install(
         "audio-separator[gpu]",
@@ -20,6 +21,68 @@ image = (
 
 volume = modal.Volume.from_name("auralis-models-cache", create_if_missing=True)
 
+
+
+def _apply_pitch_and_tempo(src_path: Path, dst_path: Path, semitones: float, tempo_rate: float) -> Path:
+    semitones = float(semitones or 0)
+    tempo_rate = float(tempo_rate or 1.0)
+    if abs(semitones) < 1e-6 and abs(tempo_rate - 1.0) < 1e-6:
+        return src_path
+
+    name_l = src_path.name.lower()
+    is_drums = any(k in name_l for k in ("drum", "kick", "snare", "cymbal", "perc"))
+    is_vocal = any(k in name_l for k in ("vocal", "lead", "backing", "coro", "voice"))
+
+    # No cambiar pitch a la bateria (solo tempo si aplica)
+    effective_semitones = 0.0 if is_drums else semitones
+    if abs(effective_semitones) < 1e-6 and abs(tempo_rate - 1.0) < 1e-6:
+        return src_path
+
+    time_ratio = 1.0 / max(0.25, min(4.0, tempo_rate))
+    in_wav = dst_path.with_suffix(".in.wav")
+    out_wav = dst_path.with_suffix(".out.wav")
+
+    def _build_rb_cmd(use_r3: bool) -> list[str]:
+        c = ["rubberband", "-q"]
+        if use_r3:
+            c.append("-3")
+        if is_vocal:
+            c.append("--formant")
+        if abs(effective_semitones) >= 1e-6:
+            c += ["-p", str(effective_semitones)]
+        if abs(time_ratio - 1.0) >= 1e-6:
+            c += ["-t", str(time_ratio)]
+        c += [str(in_wav), str(out_wav)]
+        return c
+
+    try:
+        # 1. Convertir a WAV limpio para rubberband
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src_path), "-acodec", "pcm_s24le", str(in_wav)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        # 2. Aplicar pitch/tempo con rubberband (R3 primero, fallback a R2)
+        try:
+            subprocess.run(_build_rb_cmd(True), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            engine = "R3"
+        except subprocess.CalledProcessError:
+            subprocess.run(_build_rb_cmd(False), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            engine = "R2"
+
+        # 3. Convertir resultado WAV al formato destino (.flac)
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(out_wav), str(dst_path)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        print(f"🎵 rubberband ({engine}) OK en {src_path.name}: {effective_semitones}st, {tempo_rate}x")
+        return dst_path if dst_path.exists() else src_path
+    except Exception as exc:
+        print(f"⚠️ rubberband falló en {src_path.name}: {exc}")
+        return src_path
+    finally:
+        for tmp_f in (in_wav, out_wav):
+            if tmp_f.exists():
+                tmp_f.unlink(missing_ok=True)
 
 def _process_single_job(job: dict, supabase):
     import yt_dlp
@@ -36,7 +99,16 @@ def _process_single_job(job: dict, supabase):
         supabase.table("audio_jobs").update(fields).eq("id", job_id).execute()
 
     def upload_file(local_path: Path, storage_path: str, content_type: str = "audio/flac"):
-        with open(local_path, "rb") as f:
+        semitones_val = float(params.get("semitones") or 0)
+        tempo_val = float(params.get("tempo_rate") or 1.0)
+        file_to_upload = local_path
+        if abs(semitones_val) > 1e-6 or abs(tempo_val - 1.0) > 1e-6:
+            shifted_dir = tmp / "shifted"
+            shifted_dir.mkdir(exist_ok=True)
+            stem_tag = Path(storage_path).stem
+            dst_stem = shifted_dir / f"{stem_tag}_shifted{local_path.suffix}"
+            file_to_upload = _apply_pitch_and_tempo(local_path, dst_stem, semitones_val, tempo_val)
+        with open(file_to_upload, "rb") as f:
             supabase.storage.from_(BUCKET).upload(
                 path=storage_path,
                 file=f,
@@ -136,14 +208,14 @@ def _process_single_job(job: dict, supabase):
             for f in lb_files:
                 fp = Path(f) if Path(f).is_absolute() else out_dir / f
                 low = fp.name.lower()
-                if "(vocals)" in low:
-                    st = f"{user_id}/{job_id}/lead_vocals.flac"
-                    upload_file(fp, st)
-                    output_files["lead_vocals"] = st
-                elif "(instrumental)" in low:
+                if "(instrumental)" in low:
                     st = f"{user_id}/{job_id}/backing_vocals.flac"
                     upload_file(fp, st)
                     output_files["backing_vocals"] = st
+                elif "(vocals)" in low:
+                    st = f"{user_id}/{job_id}/lead_vocals.flac"
+                    upload_file(fp, st)
+                    output_files["lead_vocals"] = st
 
             if inst_path and inst_path.exists():
                 st = f"{user_id}/{job_id}/instrumental.flac"
@@ -242,6 +314,7 @@ def _process_single_job(job: dict, supabase):
                             st = f"{user_id}/{job_id}/{norm_key}.flac"
                             upload_file(dfp, st)
                             output_files[norm_key] = st
+
 
         volume.commit()
         update_job({"status": "completed", "output_files": output_files})
