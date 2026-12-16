@@ -184,6 +184,8 @@ def _process_single_job(job: dict, supabase):
             output_dir=str(out_dir),
             output_format="FLAC",
             model_file_dir="/models",
+            normalization_threshold=0.9,
+            mdxc_params={"overlap": 8, "batch_size": 4},
         )
         output_files = {}
 
@@ -225,60 +227,55 @@ def _process_single_job(job: dict, supabase):
             stem_mode = str(params.get("stem_mode") or "").lower()
             is_six = stem_mode == "6_stems" or "6" in stem_mode
 
+            # Etapa 1 (4 y 6 stems): Aislar voz e instrumental con BS-Roformer (máxima pureza vocal)
+            sep_vocal = Separator(
+                output_dir=str(out_dir),
+                output_format="FLAC",
+                model_file_dir="/models",
+                normalization_threshold=0.9,
+                mdxc_params={"overlap": 8, "batch_size": 4},
+            )
+            sep_vocal.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+            stage1_files = sep_vocal.separate(str(input_file))
+
+            clean_vocals, clean_inst = None, None
+            for f in stage1_files:
+                fp = Path(f) if Path(f).is_absolute() else out_dir / f
+                if "(Vocals)" in fp.name:
+                    clean_vocals = fp
+                elif "(Instrumental)" in fp.name:
+                    clean_inst = fp
+
+            if clean_vocals and clean_vocals.exists():
+                st = f"{user_id}/{job_id}/vocals.flac"
+                upload_file(clean_vocals, st)
+                output_files["vocals"] = st
+
+            # Etapa 2: Separar instrumentos sobre el instrumental sin voz (shifts=4, overlap=0.5)
+            target_audio = str(clean_inst) if (clean_inst and clean_inst.exists()) else str(input_file)
+            sep_inst = Separator(
+                output_dir=str(out_dir),
+                output_format="FLAC",
+                model_file_dir="/models",
+                normalization_threshold=0.9,
+                demucs_params={"shifts": 4, "overlap": 0.5},
+            )
             if is_six:
-                # Etapa 1: Aislar voz e instrumental con BS-Roformer (máxima pureza vocal)
-                sep_vocal = Separator(
-                    output_dir=str(out_dir),
-                    output_format="FLAC",
-                    model_file_dir="/models",
-                    normalization_threshold=0.9,
-                )
-                sep_vocal.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
-                stage1_files = sep_vocal.separate(str(input_file))
-
-                clean_vocals, clean_inst = None, None
-                for f in stage1_files:
-                    fp = Path(f) if Path(f).is_absolute() else out_dir / f
-                    if "(Vocals)" in fp.name:
-                        clean_vocals = fp
-                    elif "(Instrumental)" in fp.name:
-                        clean_inst = fp
-
-                if clean_vocals and clean_vocals.exists():
-                    st = f"{user_id}/{job_id}/vocals.flac"
-                    upload_file(clean_vocals, st)
-                    output_files["vocals"] = st
-
-                # Etapa 2: Separar instrumentos sobre el instrumental sin voz con shifts=2
-                target_audio = str(clean_inst) if (clean_inst and clean_inst.exists()) else str(input_file)
-                sep_inst = Separator(
-                    output_dir=str(out_dir),
-                    output_format="FLAC",
-                    model_file_dir="/models",
-                    normalization_threshold=0.9,
-                    demucs_params={"shifts": 2, "overlap": 0.25},
-                )
                 sep_inst.load_model(model_filename="htdemucs_6s.yaml")
-                files = sep_inst.separate(target_audio)
-                for f in files:
-                    fp = Path(f) if Path(f).is_absolute() else out_dir / f
-                    low = fp.name.lower()
-                    for key in ("drums", "bass", "guitar", "piano", "other"):
-                        if f"({key})" in low:
-                            st = f"{user_id}/{job_id}/{key}.flac"
-                            upload_file(fp, st)
-                            output_files[key] = st
+                stem_keys = ("drums", "bass", "guitar", "piano", "other")
             else:
-                sep.load_model(model_filename="htdemucs_ft.yaml")
-                files = sep.separate(str(input_file))
-                for f in files:
-                    fp = Path(f) if Path(f).is_absolute() else out_dir / f
-                    low = fp.name.lower()
-                    for key in ("vocals", "drums", "bass", "other"):
-                        if f"({key})" in low:
-                            st = f"{user_id}/{job_id}/{key}.flac"
-                            upload_file(fp, st)
-                            output_files[key] = st
+                sep_inst.load_model(model_filename="htdemucs_ft.yaml")
+                stem_keys = ("drums", "bass", "other")
+
+            files = sep_inst.separate(target_audio)
+            for f in files:
+                fp = Path(f) if Path(f).is_absolute() else out_dir / f
+                low = fp.name.lower()
+                for key in stem_keys:
+                    if f"({key})" in low:
+                        st = f"{user_id}/{job_id}/{key}.flac"
+                        upload_file(fp, st)
+                        output_files[key] = st
 
         if params.get("split_drums") and "drums" in output_files:
             drums_candidates = [
