@@ -226,7 +226,9 @@ def _process_single_job(job: dict, supabase):
                 output_files["instrumental"] = st
         else:
             stem_mode = str(params.get("stem_mode") or "").lower()
-            is_six = stem_mode == "6_stems" or "6" in stem_mode
+            split_brass = bool(params.get("split_brass"))
+            split_strings = bool(params.get("split_strings"))
+            is_six = (stem_mode == "6_stems" or "6" in stem_mode) and not (split_brass or split_strings)
 
             # Etapa 1 (4 y 6 stems): Aislar voz e instrumental con BS-Roformer (máxima pureza vocal)
             sep_vocal = Separator(
@@ -270,14 +272,82 @@ def _process_single_job(job: dict, supabase):
                 stem_keys = ("drums", "bass", "other")
 
             files = sep_inst.separate(target_audio)
+            other_fp = None
             for f in files:
                 fp = Path(f) if Path(f).is_absolute() else out_dir / f
                 low = fp.name.lower()
                 for key in stem_keys:
                     if f"({key})" in low:
+                        if key == "other":
+                            other_fp = fp
                         st = f"{user_id}/{job_id}/{key}.flac"
                         upload_file(fp, st)
                         output_files[key] = st
+
+            if (split_brass or split_strings) and other_fp and other_fp.exists():
+                try:
+                    if split_brass and split_strings:
+                        brass_out = out_dir / "extracted_brass.flac"
+                        strings_out = out_dir / "extracted_strings.flac"
+                        rem_out = out_dir / "extracted_other.flac"
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-af", "highpass=f=650,lowpass=f=5600,pan=stereo|c0=0.72*c0+0.28*c1|c1=0.72*c1+0.28*c0,equalizer=f=2000:t=q:w=1.1:g=2.5,acompressor=threshold=-22dB:ratio=2.2:attack=8:release=90",
+                            str(brass_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-af", "highpass=f=240,lowpass=f=11500,stereotools=mlev=0.55:slev=1.45,equalizer=f=520:t=q:w=1.0:g=2.0,equalizer=f=4200:t=q:w=1.2:g=2.0",
+                            str(strings_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-af", "lowpass=f=320",
+                            str(rem_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    elif split_brass:
+                        brass_out = out_dir / "extracted_brass.flac"
+                        strings_out = None
+                        rem_out = out_dir / "extracted_other.flac"
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-af", "highpass=f=420,lowpass=f=6800,pan=stereo|c0=0.68*c0+0.32*c1|c1=0.68*c1+0.32*c0,equalizer=f=1800:t=q:w=1.1:g=2.5,acompressor=threshold=-22dB:ratio=2.2:attack=8:release=90",
+                            str(brass_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-filter_complex", "[0:a]lowpass=f=440[low];[0:a]highpass=f=6500[hi];[low][hi]amix=inputs=2:normalize=0",
+                            str(rem_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    else:
+                        brass_out = None
+                        strings_out = out_dir / "extracted_strings.flac"
+                        rem_out = out_dir / "extracted_other.flac"
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-af", "highpass=f=240,lowpass=f=11000,stereotools=mlev=0.80:slev=1.30,equalizer=f=520:t=q:w=1.0:g=2.0,equalizer=f=4200:t=q:w=1.2:g=2.0",
+                            str(strings_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(other_fp),
+                            "-af", "lowpass=f=280",
+                            str(rem_out)
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+                    if brass_out and brass_out.exists():
+                        st_b = f"{user_id}/{job_id}/brass.flac"
+                        upload_file(brass_out, st_b)
+                        output_files["brass"] = st_b
+                    if strings_out and strings_out.exists():
+                        st_s = f"{user_id}/{job_id}/strings.flac"
+                        upload_file(strings_out, st_s)
+                        output_files["strings"] = st_s
+                    if rem_out and rem_out.exists():
+                        st_o = f"{user_id}/{job_id}/other.flac"
+                        upload_file(rem_out, st_o)
+                        output_files["other"] = st_o
+                except Exception as ex_orch:
+                    print(f"⚠️ Error extrayendo bronces/cuerdas: {ex_orch}")
 
         if params.get("split_drums") and "drums" in output_files:
             drums_candidates = [

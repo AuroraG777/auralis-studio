@@ -96,6 +96,12 @@ function stemTheme(stem: string) {
   if (s.includes("guitar")) {
     return { hex: "#E879F9", bar: "bg-fuchsia-400", tint: "from-fuchsia-500/12 via-fuchsia-500/[0.03] to-transparent", border: "border-fuchsia-400/25", label: "text-fuchsia-300" }
   }
+  if (s.includes("brass") || s.includes("bronce")) {
+    return { hex: "#FB923C", bar: "bg-orange-400", tint: "from-orange-500/12 via-orange-500/[0.03] to-transparent", border: "border-orange-400/25", label: "text-orange-300" }
+  }
+  if (s.includes("string") || s.includes("cuerda")) {
+    return { hex: "#34D399", bar: "bg-emerald-400", tint: "from-emerald-500/12 via-emerald-500/[0.03] to-transparent", border: "border-emerald-400/25", label: "text-emerald-300" }
+  }
   if (s.includes("piano")) {
     return { hex: "#FBBF24", bar: "bg-amber-400", tint: "from-amber-500/12 via-amber-500/[0.03] to-transparent", border: "border-amber-400/25", label: "text-amber-300" }
   }

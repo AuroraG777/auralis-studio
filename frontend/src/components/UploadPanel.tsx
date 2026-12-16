@@ -126,6 +126,8 @@ export function UploadPanel({
   // Estudio & Prod
   const [stemMode, setStemMode] = useState<'4_stems' | '6_stems'>('6_stems')
   const [splitDrums, setSplitDrums] = useState(false)
+  const [splitBrass, setSplitBrass] = useState(false)
+  const [splitStrings, setSplitStrings] = useState(false)
   const [exportMidi, setExportMidi] = useState(false)
   const [extendLoop, setExtendLoop] = useState(false)
 
@@ -160,7 +162,7 @@ export function UploadPanel({
       module,
       config: {
         vocalMode, harmonies, semitones, tempoRate, protectSubBass, exportLrClick,
-        transcribeLyrics, detectVocalRange, useBsRoformer, stemMode, splitDrums,
+        transcribeLyrics, detectVocalRange, useBsRoformer, stemMode, splitDrums, splitBrass, splitStrings,
         exportMidi, extendLoop, denoiseLevel, windFilter, dereverb, vocalPresence,
         compress, autoCutSilence, masterMode, targetLufs, truePeak,
       },
@@ -184,6 +186,8 @@ export function UploadPanel({
     if (c.useBsRoformer !== undefined) setUseBsRoformer(c.useBsRoformer)
     if (c.stemMode) setStemMode(c.stemMode)
     if (c.splitDrums !== undefined) setSplitDrums(c.splitDrums)
+    if (c.splitBrass !== undefined) setSplitBrass(c.splitBrass)
+    if (c.splitStrings !== undefined) setSplitStrings(c.splitStrings)
     if (c.exportMidi !== undefined) setExportMidi(c.exportMidi)
     if (c.extendLoop !== undefined) setExtendLoop(c.extendLoop)
     if (c.denoiseLevel) setDenoiseLevel(c.denoiseLevel)
@@ -225,6 +229,8 @@ export function UploadPanel({
       return {
         stem_mode: stemMode,
         split_drums: splitDrums,
+        split_brass: splitBrass,
+        split_strings: splitStrings,
         semitones,
         tempo_rate: tempoRate,
         export_lr_click: exportLrClick,
@@ -490,6 +496,18 @@ export function UploadPanel({
               sub="Bombo, Caja, Platos y Toms (DrumSep)"
               checked={splitDrums}
               onChange={setSplitDrums}
+            />
+            <ToggleRow
+              label="Aislar sección de bronces (Brass)"
+              sub="Trompetas, saxos y metales desde Otros"
+              checked={splitBrass}
+              onChange={setSplitBrass}
+            />
+            <ToggleRow
+              label="Aislar sección de cuerdas (Strings)"
+              sub="Violines, cellos y arreglos orquestales"
+              checked={splitStrings}
+              onChange={setSplitStrings}
             />
 
             <div className="space-y-3 pt-1">
