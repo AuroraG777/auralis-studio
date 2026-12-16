@@ -500,9 +500,8 @@ export function Mixer({ job }: { job: AudioJob }) {
   const attachWebAudioNodes = () => {
     try {
       if (!playCtxRef.current) {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-        const ctx = new AudioCtx()
-        Tone.setContext(new Tone.Context(ctx))
+        const toneCtx = Tone.getContext()
+        const ctx = toneCtx.rawContext as AudioContext
         const mGain = ctx.createGain()
         const mAnalyser = ctx.createAnalyser()
         mAnalyser.fftSize = 256
@@ -511,7 +510,7 @@ export function Mixer({ job }: { job: AudioJob }) {
           windowSize: 0.12,
           delayTime: 0,
           feedback: 0,
-          wet: 1,
+          wet: liveSemitones === 0 ? 0 : 1,
         })
         Tone.connect(mGain, shifter)
         Tone.connect(shifter, mAnalyser)
@@ -592,6 +591,7 @@ export function Mixer({ job }: { job: AudioJob }) {
 
     if (pitchShiftRef.current) {
       pitchShiftRef.current.pitch = liveSemitones
+      pitchShiftRef.current.wet.value = liveSemitones === 0 ? 0 : 1
     }
 
     Object.entries(audioRefs.current).forEach(([stem, audio]) => {
