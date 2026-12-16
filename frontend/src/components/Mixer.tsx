@@ -477,6 +477,319 @@ const EQ_PRESETS: Record<string, { label: string; gains: number[] }> = {
   pop: { label: "Pop / Punch", gains: [3, 1, -1, 2, 3, 2] },
 }
 
+function buildSmoothEqPath(pts: { x: number; y: number }[], minY: number, maxY: number): string {
+  if (pts.length === 0) return ""
+  const clampY = (v: number) => Math.max(minY, Math.min(maxY, v))
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)]
+    const p1 = pts[i]
+    const p2 = pts[i + 1]
+    const p3 = pts[Math.min(pts.length - 1, i + 2)]
+    const cp1x = p1.x + (p2.x - p0.x) / 6
+    const cp1y = clampY(p1.y + (p2.y - p0.y) / 6)
+    const cp2x = p2.x - (p3.x - p1.x) / 6
+    const cp2y = clampY(p2.y - (p3.y - p1.y) / 6)
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+  }
+  return d
+}
+
+interface EqPointerEventLike {
+  clientX: number
+  clientY: number
+  pointerId: number
+  currentTarget: SVGSVGElement
+  preventDefault: () => void
+}
+
+function EqCurveEditor({
+  gains,
+  enabled,
+  preset,
+  onToggleEnabled,
+  onSelectPreset,
+  onChangeBand,
+}: {
+  gains: number[]
+  enabled: boolean
+  preset: string
+  onToggleEnabled: () => void
+  onSelectPreset: (key: string) => void
+  onChangeBand: (idx: number, val: number) => void
+}) {
+  const dragIdxRef = useRef<number | null>(null)
+  const [activeIdx, setActiveIdx] = useState<number | null>(null)
+
+  const VB_W = 640
+  const VB_H = 188
+  const PAD_L = 52
+  const PAD_R = 24
+  const PAD_T = 22
+  const PAD_B = 28
+  const plotW = VB_W - PAD_L - PAD_R
+  const plotH = VB_H - PAD_T - PAD_B
+  const bottomY = PAD_T + plotH
+
+  const bandX = (i: number) => PAD_L + ((i + 0.5) / EQ_BANDS.length) * plotW
+  const gainToY = (g: number) => PAD_T + ((12 - g) / 24) * plotH
+  const yToGain = (y: number) => Math.max(-12, Math.min(12, Math.round(12 - ((y - PAD_T) / plotH) * 24)))
+
+  const toSvgCoords = (svg: SVGSVGElement, clientX: number, clientY: number) => {
+    const rect = svg.getBoundingClientRect()
+    return {
+      x: ((clientX - rect.left) / Math.max(1, rect.width)) * VB_W,
+      y: ((clientY - rect.top) / Math.max(1, rect.height)) * VB_H,
+    }
+  }
+
+  const nearestBand = (x: number) => {
+    let best = 0
+    let bestDist = Infinity
+    for (let i = 0; i < EQ_BANDS.length; i++) {
+      const dist = Math.abs(x - bandX(i))
+      if (dist < bestDist) {
+        bestDist = dist
+        best = i
+      }
+    }
+    return best
+  }
+
+  const handlePointerDown = (e: EqPointerEventLike) => {
+    e.preventDefault()
+    const svg = e.currentTarget
+    const { x, y } = toSvgCoords(svg, e.clientX, e.clientY)
+    const idx = nearestBand(x)
+    dragIdxRef.current = idx
+    setActiveIdx(idx)
+    svg.setPointerCapture(e.pointerId)
+    onChangeBand(idx, yToGain(y))
+  }
+
+  const handlePointerMove = (e: EqPointerEventLike) => {
+    const { x, y } = toSvgCoords(e.currentTarget, e.clientX, e.clientY)
+    if (dragIdxRef.current !== null) {
+      onChangeBand(dragIdxRef.current, yToGain(y))
+    } else if (x >= PAD_L && x <= PAD_L + plotW) {
+      setActiveIdx(nearestBand(x))
+    }
+  }
+
+  const handlePointerUp = () => {
+    dragIdxRef.current = null
+  }
+
+  const handleDoubleClick = (e: { clientX: number; clientY: number; currentTarget: SVGSVGElement }) => {
+    const { x } = toSvgCoords(e.currentTarget, e.clientX, e.clientY)
+    onChangeBand(nearestBand(x), 0)
+  }
+
+  const nodes = EQ_BANDS.map((band, i) => ({
+    ...band,
+    x: bandX(i),
+    y: gainToY(gains[i] ?? 0),
+    gain: gains[i] ?? 0,
+  }))
+  const curvePts = [
+    { x: PAD_L, y: nodes[0].y },
+    ...nodes.map((n) => ({ x: n.x, y: n.y })),
+    { x: PAD_L + plotW, y: nodes[nodes.length - 1].y },
+  ]
+  const linePath = buildSmoothEqPath(curvePts, PAD_T, bottomY)
+  const areaPath = `${linePath} L ${(PAD_L + plotW).toFixed(1)} ${bottomY.toFixed(1)} L ${PAD_L.toFixed(1)} ${bottomY.toFixed(1)} Z`
+
+  return (
+    <div className="md:col-span-12 mt-2 rounded-2xl border border-white/[0.08] bg-[#0b0b12]/90 overflow-hidden shadow-lg shadow-black/40">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-white/[0.07] bg-white/[0.02]">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-semibold tracking-tight text-white">EQ Master</span>
+          <span
+            className={`w-1.5 h-1.5 rounded-full transition ${
+              enabled ? "bg-violet-400 shadow-[0_0_8px_#a78bfa]" : "bg-zinc-600"
+            }`}
+          />
+          {activeIdx !== null && (
+            <span className="ml-1 text-[10px] font-mono text-zinc-400">
+              {EQ_BANDS[activeIdx].label}:{" "}
+              <span className="text-cyan-300">
+                {(gains[activeIdx] ?? 0) > 0 ? `+${gains[activeIdx]}` : gains[activeIdx] ?? 0} dB
+              </span>
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2.5">
+          <select
+            value={preset}
+            onChange={(e) => onSelectPreset(e.target.value)}
+            aria-label="Preset de ecualizador"
+            className="rounded-lg border border-white/10 bg-black/60 px-2.5 py-1 text-[11px] font-medium text-zinc-200 outline-none focus:border-violet-400/50 cursor-pointer"
+          >
+            {Object.entries(EQ_PRESETS).map(([key, p]) => (
+              <option key={key} value={key} className="bg-zinc-950 text-zinc-100">
+                {p.label}
+              </option>
+            ))}
+            {preset === "custom" && (
+              <option value="custom" className="bg-zinc-950 text-zinc-100">
+                Personalizado
+              </option>
+            )}
+          </select>
+          <button
+            type="button"
+            onClick={onToggleEnabled}
+            aria-pressed={enabled}
+            className={`relative inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold cursor-pointer transition ${
+              enabled
+                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.28)]"
+                : "border-white/10 bg-black/50 text-zinc-400"
+            }`}
+          >
+            <span>{enabled ? "ON" : "OFF"}</span>
+            <span className={`w-3 h-3 rounded-full transition ${enabled ? "bg-emerald-400" : "bg-zinc-600"}`} />
+          </button>
+        </div>
+      </div>
+
+      <div className="px-2 pt-2 pb-1.5">
+        <svg
+          viewBox={`0 0 ${VB_W} ${VB_H}`}
+          className={`w-full h-[188px] select-none touch-none cursor-crosshair transition-opacity ${
+            enabled ? "opacity-100" : "opacity-35"
+          }`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={() => {
+            if (dragIdxRef.current === null) setActiveIdx(null)
+          }}
+          onDoubleClick={handleDoubleClick}
+        >
+          <defs>
+            <linearGradient id="auralisEqStroke" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#a855f7" />
+              <stop offset="50%" stopColor="#818cf8" />
+              <stop offset="100%" stopColor="#22d3ee" />
+            </linearGradient>
+            <linearGradient id="auralisEqFill" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#9333ea" stopOpacity="0.28" />
+              <stop offset="55%" stopColor="#6366f1" stopOpacity="0.18" />
+              <stop offset="100%" stopColor="#06b6d4" stopOpacity="0.22" />
+            </linearGradient>
+            <filter id="auralisEqGlow" x="-20%" y="-20%" width="140%" height="140%">
+              <feGaussianBlur stdDeviation="2.5" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+          </defs>
+
+          <rect
+            x={PAD_L}
+            y={PAD_T}
+            width={plotW}
+            height={plotH}
+            fill="rgba(255,255,255,0.015)"
+            stroke="rgba(255,255,255,0.08)"
+            strokeWidth="1"
+          />
+
+          {[12, 6, 0, -6, -12].map((db) => {
+            const y = gainToY(db)
+            return (
+              <g key={db}>
+                <line
+                  x1={PAD_L}
+                  y1={y}
+                  x2={PAD_L + plotW}
+                  y2={y}
+                  stroke={db === 0 ? "rgba(255,255,255,0.18)" : "rgba(255,255,255,0.05)"}
+                  strokeWidth="1"
+                />
+                {(db === 12 || db === 0 || db === -12) && (
+                  <text
+                    x={PAD_L - 8}
+                    y={y + 3}
+                    textAnchor="end"
+                    fontSize="10"
+                    fill="#71717a"
+                    style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace" }}
+                  >
+                    {db > 0 ? `+${db} dB` : `${db} dB`}
+                  </text>
+                )}
+              </g>
+            )
+          })}
+
+          {nodes.map((n, i) => (
+            <g key={n.freq}>
+              <line
+                x1={n.x}
+                y1={n.y}
+                x2={n.x}
+                y2={bottomY}
+                stroke={activeIdx === i ? "rgba(167,139,250,0.45)" : "rgba(255,255,255,0.14)"}
+                strokeWidth="1"
+                strokeDasharray="3 4"
+              />
+              <text
+                x={n.x}
+                y={bottomY + 18}
+                textAnchor="middle"
+                fontSize="10"
+                fill={activeIdx === i ? "#e4e4e7" : "#a1a1aa"}
+                style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace" }}
+              >
+                {n.label}
+              </text>
+            </g>
+          ))}
+
+          <path d={areaPath} fill="url(#auralisEqFill)" />
+          <path
+            d={linePath}
+            fill="none"
+            stroke="url(#auralisEqStroke)"
+            strokeWidth="2.5"
+            filter="url(#auralisEqGlow)"
+          />
+
+          {nodes.map((n, i) => {
+            const isHi = activeIdx === i
+            const color = i < 2 ? "#a855f7" : i < 4 ? "#60a5fa" : "#22d3ee"
+            return (
+              <g key={n.freq}>
+                <circle cx={n.x} cy={n.y} r={isHi ? 12 : 9} fill={color} fillOpacity={isHi ? 0.25 : 0.14} />
+                <circle cx={n.x} cy={n.y} r={isHi ? 6.5 : 5.5} fill="#09090f" stroke={color} strokeWidth="2" />
+                <circle cx={n.x} cy={n.y} r="2.6" fill={color} />
+                {(isHi || n.gain !== 0) && (
+                  <text
+                    x={n.x}
+                    y={Math.max(12, n.y - 12)}
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fill={isHi ? "#f4f4f5" : "#a1a1aa"}
+                    style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace" }}
+                  >
+                    {n.gain > 0 ? `+${n.gain}` : n.gain}
+                  </text>
+                )}
+              </g>
+            )
+          })}
+        </svg>
+        <div className="px-2 pb-0.5 text-center text-[10px] text-zinc-500">
+          Arrastra los puntos para ecualizar · Doble clic en una banda para volver a 0 dB
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function Mixer({ job }: { job: AudioJob }) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -1034,13 +1347,20 @@ export function Mixer({ job }: { job: AudioJob }) {
             <button
               type="button"
               onClick={() => setEqOpen((v) => !v)}
-              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 cursor-pointer transition ${
-                eqOpen || (eqEnabled && eqPreset !== "flat")
-                  ? "border-violet-400/50 bg-violet-500/20 text-violet-200"
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                eqOpen
+                  ? "border-violet-400/50 bg-violet-500/20 text-violet-100"
                   : "border-white/10 bg-black/40 hover:bg-white/[0.08] text-zinc-300 hover:text-white"
               }`}
             >
-              EQ {eqEnabled ? (eqPreset === "custom" ? "Custom" : EQ_PRESETS[eqPreset]?.label || "ON") : "OFF"}
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  eqEnabled && eqPreset !== "flat"
+                    ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                    : "bg-zinc-600"
+                }`}
+              />
+              EQ
             </button>
             <button
               type="button"
@@ -1054,73 +1374,14 @@ export function Mixer({ job }: { job: AudioJob }) {
           </div>
 
           {eqOpen && (
-            <div className="md:col-span-12 mt-2 pt-3 border-t border-white/[0.07] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {Object.entries(EQ_PRESETS).map(([key, p]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => applyEqPreset(key)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
-                        eqEnabled && eqPreset === key
-                          ? "bg-violet-500/25 border-violet-400/50 text-violet-100"
-                          : "bg-black/40 border-white/10 text-zinc-400 hover:text-zinc-200 hover:border-white/20"
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                  {eqPreset === "custom" && (
-                    <span className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-fuchsia-500/20 border border-fuchsia-400/40 text-fuchsia-200">
-                      Personalizado
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setEqEnabled((v) => !v)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer transition ${
-                      eqEnabled
-                        ? "bg-emerald-500/20 border-emerald-400/40 text-emerald-200"
-                        : "bg-black/40 border-white/10 text-zinc-400"
-                    }`}
-                  >
-                    {eqEnabled ? "EQ ON" : "BYPASS"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyEqPreset("flat")}
-                    className="px-2 py-1 rounded-lg text-[11px] bg-black/40 border border-white/10 text-zinc-400 hover:text-white cursor-pointer transition"
-                  >
-                    Reset EQ
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
-                {EQ_BANDS.map((band, idx) => (
-                  <div key={band.freq} className="p-2.5 rounded-xl bg-black/40 border border-white/[0.06] space-y-1.5">
-                    <div className="flex items-center justify-between text-[10px] font-mono">
-                      <span className="text-zinc-400">{band.label}</span>
-                      <span className={eqGains[idx] === 0 ? "text-zinc-500" : eqGains[idx] > 0 ? "text-emerald-300" : "text-amber-300"}>
-                        {eqGains[idx] > 0 ? `+${eqGains[idx]}` : eqGains[idx]} dB
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={-12}
-                      max={12}
-                      step={1}
-                      value={eqGains[idx]}
-                      onChange={(e) => updateEqBand(idx, Number(e.target.value))}
-                      className="w-full auralis-slider"
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
+            <EqCurveEditor
+              gains={eqGains}
+              enabled={eqEnabled}
+              preset={eqPreset}
+              onToggleEnabled={() => setEqEnabled((v) => !v)}
+              onSelectPreset={applyEqPreset}
+              onChangeBand={updateEqBand}
+            />
           )}
 
           {liveSemitones !== 0 && (
