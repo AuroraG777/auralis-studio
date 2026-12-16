@@ -8,7 +8,7 @@ import {
   Activity, Guitar, FileAudio, Subtitles, AlignLeft, RotateCcw,
 } from "lucide-react"
 import type { AudioJob } from "../types/audio"
-import { exportCustomMixWav, exportSingleStem, type ExportFormat } from "../utils/audioExport"
+import { exportCustomMixWav, exportSingleStem, buildStemBlob, triggerDownload, downloadRemoteFile, type ExportFormat } from "../utils/audioExport"
 
 const peaksCache = new Map<string, number[]>()
 let sharedDecodeCtx: AudioContext | null = null
@@ -1192,22 +1192,17 @@ export function Mixer({ job }: { job: AudioJob }) {
     try {
       const zip = new JSZip()
       const prefix = buildDawPrefix()
+      const pitchTag = Math.abs(liveSemitones) > 1e-4 ? `_${liveSemitones > 0 ? "+" : ""}${liveSemitones}st` : ""
+      let actualExt: string = exportFormat
       for (const [name, url] of stems) {
-        const res = await fetch(url)
-        const blob = await res.blob()
-        zip.file(`${prefix}_${name}.flac`, blob)
+        const { blob, ext } = await buildStemBlob(name, url, exportFormat, liveSemitones, liveTempo)
+        actualExt = ext
+        zip.file(`${prefix}_${name}${pitchTag}.${ext}`, blob)
       }
       const content = await zip.generateAsync({ type: "blob" })
-      const url = URL.createObjectURL(content)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `${prefix}_Auralis_Stems.zip`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
-    } catch {
-      alert("No se pudo generar el archivo ZIP.")
+      triggerDownload(content, `${prefix}_Auralis_Stems_${actualExt.toUpperCase()}${pitchTag}.zip`)
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "No se pudo generar el archivo ZIP.")
     } finally {
       setZipping(false)
     }
@@ -1254,49 +1249,63 @@ export function Mixer({ job }: { job: AudioJob }) {
         {job.status === "completed" && (
           <div className="flex items-center gap-2 flex-wrap">
             {midiUrl && (
-              <a href={midiUrl} download={`${dawPrefix}.mid`} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition">
+              <button
+                type="button"
+                onClick={() => {
+                  downloadRemoteFile(midiUrl, `${dawPrefix}.mid`).catch((err: unknown) => {
+                    alert(err instanceof Error ? err.message : "No se pudo descargar el archivo .MID.")
+                  })
+                }}
+                className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              >
                 <FileAudio className="w-3.5 h-3.5" /> .MID
-              </a>
+              </button>
             )}
             {srtUrl && (
-              <a href={srtUrl} download={`${dawPrefix}.srt`} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition">
+              <button
+                type="button"
+                onClick={() => {
+                  downloadRemoteFile(srtUrl, `${dawPrefix}.srt`).catch((err: unknown) => {
+                    alert(err instanceof Error ? err.message : "No se pudo descargar el archivo .SRT.")
+                  })
+                }}
+                className="px-2.5 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              >
                 <Subtitles className="w-3.5 h-3.5" /> .SRT
-              </a>
+              </button>
             )}
             {stems.length > 0 && (
               <div className="inline-flex items-center rounded-lg border border-white/10 bg-black/30 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setExportFormat("mp3")}
-                  disabled={exporting}
-                  className={`px-2 py-1.5 text-[11px] font-mono font-semibold transition cursor-pointer ${
-                    exportFormat === "mp3"
-                      ? "bg-violet-500/25 text-violet-200"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  MP3
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExportFormat("wav")}
-                  disabled={exporting}
-                  className={`px-2 py-1.5 text-[11px] font-mono font-semibold border-l border-white/10 transition cursor-pointer ${
-                    exportFormat === "wav"
-                      ? "bg-violet-500/25 text-violet-200"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  WAV
-                </button>
+                {(["mp3", "wav", "flac"] as const).map((fmt, idx) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setExportFormat(fmt)}
+                    disabled={exporting || zipping || downloadingStem !== null}
+                    className={`px-2 py-1.5 text-[11px] font-mono font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      idx > 0 ? "border-l border-white/10" : ""
+                    } ${
+                      exportFormat === fmt
+                        ? "bg-violet-500/25 text-violet-200"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {fmt.toUpperCase()}
+                  </button>
+                ))}
                 <button
                   type="button"
                   onClick={handleBounceExport}
                   disabled={exporting}
+                  title={
+                    exportFormat === "flac"
+                      ? "La mezcla combinada se exporta en WAV sin pérdida; los stems y el ZIP usan FLAC original"
+                      : undefined
+                  }
                   className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border-l border-white/10 disabled:opacity-50 text-zinc-100 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
                 >
                   {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Disc3 className="w-3.5 h-3.5 text-emerald-400" />}
-                  {exporting ? "Renderizando..." : `Mezcla ${exportFormat.toUpperCase()}`}
+                  {exporting ? "Renderizando..." : `Mezcla ${exportFormat === "flac" ? "WAV" : exportFormat.toUpperCase()}`}
                 </button>
               </div>
             )}
@@ -1628,7 +1637,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                                 type="button"
                                 onClick={() => handleStemExport(stem, url)}
                                 disabled={downloadingStem !== null}
-                                title={`Descargar solo ${stem}.${exportFormat}`}
+                                title={`Descargar solo ${stem}.${exportFormat === "flac" && (Math.abs(liveSemitones) > 1e-4 || Math.abs(liveTempo - 1.0) > 1e-4) ? "wav" : exportFormat}`}
                                 className="w-6 h-6 rounded-md border border-white/12 bg-black/45 hover:border-violet-400/60 hover:bg-violet-500/20 disabled:opacity-50 text-zinc-300 hover:text-white flex items-center justify-center transition cursor-pointer"
                               >
                                 {downloadingStem === stem ? (

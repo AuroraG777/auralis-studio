@@ -1,7 +1,14 @@
 import * as Tone from "tone"
 import { Mp3Encoder } from "@breezystack/lamejs"
 
-export type ExportFormat = "wav" | "mp3"
+export type ExportFormat = "mp3" | "wav" | "flac"
+
+function getAudioContextConstructor(): typeof AudioContext {
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+  )
+}
 
 function floatTo16BitPCM(input: Float32Array): Int16Array {
   const out = new Int16Array(input.length)
@@ -81,7 +88,7 @@ function encodeMp3(buffer: AudioBuffer, kbps = 320): Blob {
   return new Blob(mp3Data, { type: "audio/mpeg" })
 }
 
-function triggerDownload(blob: Blob, downloadName: string) {
+export function triggerDownload(blob: Blob, downloadName: string) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement("a")
   a.href = url
@@ -89,7 +96,16 @@ function triggerDownload(blob: Blob, downloadName: string) {
   document.body.appendChild(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}
+
+export async function downloadRemoteFile(url: string, downloadName: string) {
+  const res = await fetch(url)
+  if (!res.ok) {
+    throw new Error(`No se pudo descargar ${downloadName} (HTTP ${res.status}).`)
+  }
+  const blob = await res.blob()
+  triggerDownload(blob, downloadName)
 }
 
 async function renderMixBuffer(
@@ -162,12 +178,16 @@ export async function exportCustomMixWav(
     throw new Error("Activa al menos una pista antes de exportar la mezcla.")
   }
 
-  const decodeCtx = new AudioContext()
+  const AudioCtx = getAudioContextConstructor()
+  const decodeCtx = new AudioCtx()
   const decoded: { name: string; buffer: AudioBuffer; gain: number }[] = []
 
   try {
     for (const [name, url] of activeStems) {
       const res = await fetch(url)
+      if (!res.ok) {
+        throw new Error(`No se pudo cargar ${name} (HTTP ${res.status}).`)
+      }
       const arr = await res.arrayBuffer()
       const audioBuffer = await decodeCtx.decodeAudioData(arr)
       decoded.push({ name, buffer: audioBuffer, gain: volumes[name] ?? 1 })
@@ -177,9 +197,47 @@ export async function exportCustomMixWav(
   }
 
   const rendered = await renderMixBuffer(decoded, livePitch, liveTempo)
-  const blob = format === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
+  const outExt: "mp3" | "wav" = format === "mp3" ? "mp3" : "wav"
+  const blob = outExt === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
   const pitchTag = Math.abs(livePitch) > 1e-4 ? `_${livePitch > 0 ? "+" : ""}${livePitch}st` : ""
-  triggerDownload(blob, `${filename.replace(/\.[^/.]+$/, "")}_auralis_mix${pitchTag}.${format}`)
+  triggerDownload(blob, `${filename.replace(/\.[^/.]+$/, "")}_auralis_mix${pitchTag}.${outExt}`)
+}
+
+export async function buildStemBlob(
+  stemName: string,
+  url: string,
+  format: ExportFormat = "mp3",
+  livePitch = 0,
+  liveTempo = 1.0
+): Promise<{ blob: Blob; ext: "mp3" | "wav" | "flac" }> {
+  const needsLiveFx = Math.abs(livePitch) > 1e-4 || Math.abs(liveTempo - 1.0) > 1e-4
+  const res = await fetch(url)
+  if (!res.ok) {
+    throw new Error(`No se pudo descargar ${stemName} (HTTP ${res.status}).`)
+  }
+
+  if (format === "flac" && !needsLiveFx) {
+    return { blob: await res.blob(), ext: "flac" }
+  }
+
+  const AudioCtx = getAudioContextConstructor()
+  const decodeCtx = new AudioCtx()
+  let audioBuffer: AudioBuffer
+  try {
+    const arr = await res.arrayBuffer()
+    audioBuffer = await decodeCtx.decodeAudioData(arr)
+  } finally {
+    await decodeCtx.close()
+  }
+
+  const rendered = await renderMixBuffer(
+    [{ name: stemName, buffer: audioBuffer, gain: 1 }],
+    livePitch,
+    liveTempo
+  )
+  const outExt: "mp3" | "wav" = format === "mp3" ? "mp3" : "wav"
+  const blob = outExt === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
+  return { blob, ext: outExt }
 }
 
 export async function exportSingleStem(
@@ -190,18 +248,8 @@ export async function exportSingleStem(
   livePitch = 0,
   liveTempo = 1.0
 ) {
-  const decodeCtx = new AudioContext()
-  let audioBuffer: AudioBuffer
-  try {
-    const res = await fetch(url)
-    const arr = await res.arrayBuffer()
-    audioBuffer = await decodeCtx.decodeAudioData(arr)
-  } finally {
-    await decodeCtx.close()
-  }
-
-  const rendered = await renderMixBuffer([{ name: stemName, buffer: audioBuffer, gain: 1 }], livePitch, liveTempo)
-  const blob = format === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
+  const { blob, ext } = await buildStemBlob(stemName, url, format, livePitch, liveTempo)
   const pitchTag = Math.abs(livePitch) > 1e-4 ? `_${livePitch > 0 ? "+" : ""}${livePitch}st` : ""
-  triggerDownload(blob, `${prefix}_${stemName}${pitchTag}.${format}`)
+  triggerDownload(blob, `${prefix}_${stemName}${pitchTag}.${ext}`)
+  return ext
 }
