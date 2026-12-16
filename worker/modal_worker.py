@@ -330,7 +330,7 @@ def _process_single_job(job: dict, supabase):
 
 @app.function(
     image=image,
-    gpu="T4",
+    gpu="L4",
     timeout=900,
     volumes={"/models": volume},
     secrets=[modal.Secret.from_name("auralis-secrets")],
