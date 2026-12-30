@@ -9,7 +9,7 @@ import {
 } from "lucide-react"
 import type { AudioJob } from "../types/audio"
 import { exportCustomMixWav, exportSingleStem, buildStemBlob, triggerDownload, downloadRemoteFile, type ExportFormat } from "../utils/audioExport"
-
+import { fetchWithStemCache, getStemCacheKey } from "../utils/stemCache"
 const peaksCache = new Map<string, number[]>()
 let sharedDecodeCtx: AudioContext | null = null
 
@@ -25,7 +25,7 @@ async function extractPeaks(url: string, samples = 240): Promise<number[]> {
   const cached = peaksCache.get(url)
   if (cached) return cached
 
-  const res = await fetch(url)
+  const res = await fetchWithStemCache(url)
   const buf = await res.arrayBuffer()
   const ctx = getDecodeAudioContext()
   const audioBuffer = await ctx.decodeAudioData(buf.slice(0))
@@ -832,6 +832,43 @@ export function Mixer({ job }: { job: AudioJob }) {
 
   const allEntries = job.signed_urls ? Object.entries(job.signed_urls) : []
   const stems = allEntries.filter(([name]) => !name.includes("midi") && !name.includes("srt"))
+  const [localStemUrls, setLocalStemUrls] = useState<Record<string, string>>({})
+  const stemsCacheSig = stems.map(([name, u]) => `${name}:${getStemCacheKey(u)}`).join("|")
+
+  useEffect(() => {
+    let cancelled = false
+    const createdBlobUrls: string[] = []
+    setLocalStemUrls({})
+
+    if (!stems.length) return
+
+    stems.forEach(([stemName, remoteUrl]) => {
+      void (async () => {
+        try {
+          const res = await fetchWithStemCache(remoteUrl)
+          if (!res.ok) throw new Error(`HTTP ${res.status}`)
+          const blob = await res.blob()
+          const objectUrl = URL.createObjectURL(blob)
+          if (cancelled) {
+            URL.revokeObjectURL(objectUrl)
+            return
+          }
+          createdBlobUrls.push(objectUrl)
+          setLocalStemUrls((prev) => ({ ...prev, [stemName]: objectUrl }))
+        } catch {
+          if (!cancelled) {
+            setLocalStemUrls((prev) => ({ ...prev, [stemName]: remoteUrl }))
+          }
+        }
+      })()
+    })
+
+    return () => {
+      cancelled = true
+      createdBlobUrls.forEach((u) => URL.revokeObjectURL(u))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job.id, stemsCacheSig])
   const midiUrl = job.signed_urls?.archivo_midi
   const srtUrl = job.signed_urls?.subtitulos_srt
 
@@ -1590,7 +1627,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                   >
                     <audio
                       ref={(el) => { if (el) audioRefs.current[stem] = el }}
-                      src={url}
+                      src={localStemUrls[stem] || undefined}
                       crossOrigin="anonymous"
                       preload="auto"
                       onLoadedMetadata={(e) => {

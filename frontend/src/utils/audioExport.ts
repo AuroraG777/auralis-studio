@@ -1,5 +1,7 @@
 import * as Tone from "tone"
 import { Mp3Encoder } from "@breezystack/lamejs"
+import { fetchWithStemCache } from "./stemCache"
+
 
 export type ExportFormat = "mp3" | "wav" | "flac"
 
@@ -100,7 +102,7 @@ export function triggerDownload(blob: Blob, downloadName: string) {
 }
 
 export async function downloadRemoteFile(url: string, downloadName: string) {
-  const res = await fetch(url)
+  const res = await fetchWithStemCache(url)
   if (!res.ok) {
     throw new Error(`No se pudo descargar ${downloadName} (HTTP ${res.status}).`)
   }

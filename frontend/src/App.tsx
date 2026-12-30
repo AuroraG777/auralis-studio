@@ -1,16 +1,22 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { supabase } from './lib/supabase'
+import { deleteJobStemsFromCache } from './utils/stemCache'
 import { Auth } from './components/Auth'
 import { AuralisLogo } from './components/AuralisLogo'
 import { UploadPanel } from './components/UploadPanel'
 import { Mixer } from './components/Mixer'
 import { JobHistory } from './components/JobHistory'
-import { PricingModal } from './components/PricingModal'
 import { NotesPanel } from './components/NotesPanel'
-import { AdminPanel } from './components/AdminPanel'
 import { LogOut, Crown, Mic2, Layers, Video, Radio, Coins, ShieldCheck } from 'lucide-react'
 import type { Session } from '@supabase/supabase-js'
 import type { AudioJob, AudioModule, UserProfile } from './types/audio'
+
+const PricingModal = lazy(() =>
+  import('./components/PricingModal').then((m) => ({ default: m.PricingModal }))
+)
+const AdminPanel = lazy(() =>
+  import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+)
 
 const API_URL = import.meta.env.VITE_API_URL
 
@@ -100,33 +106,74 @@ export default function App() {
     const headers = await getAuthHeaders()
     const res = await fetch(`${API_URL}/api/audio/jobs/${jobId}`, { method: 'DELETE', headers })
     if (res.ok) {
+      void deleteJobStemsFromCache(jobId)
       setJobs((prev) => prev.filter((j) => j.id !== jobId))
       if (activeJob?.id === jobId) setActiveJob(null)
     }
   }
 
-  useEffect(() => {
-    if (!activeJob || !session || activeJob.status === 'completed' || activeJob.status === 'failed') return
+  const pendingIdsKey = Array.from(
+    new Set([
+      ...jobs
+        .filter((j) => j.status === 'queued' || j.status === 'processing')
+        .map((j) => j.id),
+      ...(activeJob && (activeJob.status === 'queued' || activeJob.status === 'processing')
+        ? [activeJob.id]
+        : []),
+    ])
+  )
+    .sort()
+    .join(',')
 
-    const interval = setInterval(async () => {
+  useEffect(() => {
+    if (!session || !pendingIdsKey) return
+    const ids = pendingIdsKey.split(',').filter(Boolean)
+    let cancelled = false
+    let inFlight = false
+
+    const tick = async () => {
+      if (inFlight || cancelled) return
+      inFlight = true
       try {
         const headers = await getAuthHeaders()
-        const res = await fetch(`${API_URL}/api/audio/jobs/${activeJob.id}`, { headers })
-        if (res.ok) {
-          const updated: AudioJob = await res.json()
-          setActiveJob(updated)
-          setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
-          if (updated.status === 'failed' || updated.status === 'completed') {
-            loadProfile(session.user.id)
+        let anySettled = false
+        const results = await Promise.all(
+          ids.map(async (id) => {
+            try {
+              const res = await fetch(`${API_URL}/api/audio/jobs/${id}`, { headers })
+              return res.ok ? ((await res.json()) as AudioJob) : null
+            } catch {
+              return null
+            }
+          })
+        )
+        if (cancelled) return
+        const updates = new Map<string, AudioJob>()
+        for (const updated of results) {
+          if (!updated) continue
+          updates.set(updated.id, updated)
+          if (updated.status === 'completed' || updated.status === 'failed') {
+            anySettled = true
           }
         }
-      } catch {
-        // Reintenta silenciosamente
+        if (updates.size > 0) {
+          setJobs((prev) => prev.map((j) => updates.get(j.id) ?? j))
+          setActiveJob((curr) => (curr && updates.has(curr.id) ? updates.get(curr.id)! : curr))
+        }
+        if (anySettled) {
+          loadProfile(session.user.id)
+        }
+      } finally {
+        inFlight = false
       }
-    }, 4000)
+    }
 
-    return () => clearInterval(interval)
-  }, [activeJob, session, getAuthHeaders, loadProfile])
+    const interval = setInterval(tick, 4000)
+    return () => {
+      cancelled = true
+      clearInterval(interval)
+    }
+  }, [pendingIdsKey, session, getAuthHeaders, loadProfile])
 
   if (!session) return <Auth />
 
@@ -314,7 +361,15 @@ export default function App() {
         </header>
 
         {activeView === 'admin' && isAdmin ? (
-          <AdminPanel onBalanceChanged={() => loadProfile(session.user.id)} />
+          <Suspense
+            fallback={
+              <div className="glass-panel rounded-2xl p-10 text-center text-xs text-zinc-400">
+                Cargando panel de administración...
+              </div>
+            }
+          >
+            <AdminPanel onBalanceChanged={() => loadProfile(session.user.id)} />
+          </Suspense>
         ) : (
           <main className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
             {/* Panel Izquierdo: Entrada de Audio + Controles + Proyectos */}
@@ -371,13 +426,17 @@ export default function App() {
         )}
       </div>
 
-      <PricingModal
-        open={pricingOpen}
-        currentRole={currentRole}
-        creditsSongs={creditsSongs}
-        userEmail={session.user.email}
-        onClose={() => setPricingOpen(false)}
-      />
+      {pricingOpen && (
+        <Suspense fallback={null}>
+          <PricingModal
+            open={pricingOpen}
+            currentRole={currentRole}
+            creditsSongs={creditsSongs}
+            userEmail={session.user.email}
+            onClose={() => setPricingOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

@@ -137,7 +137,7 @@ def build_signed_urls(output_files: dict) -> dict:
     if not output_files:
         return signed_urls
     for stem_name, path in output_files.items():
-        res = supabase.storage.from_("audio-files").create_signed_url(path, 3600)
+        res = supabase.storage.from_("audio-files").create_signed_url(path, 14400)
         url = res.get("signedURL") or res.get("signedUrl")
         if url:
             signed_urls[stem_name] = url
@@ -272,21 +272,19 @@ def get_audio_job(job_id: str, authorization: Optional[str] = Header(default=Non
 
 @app.patch("/api/audio/jobs/{job_id}/notes")
 def update_job_notes(job_id: str, req: UpdateNotesRequest, authorization: Optional[str] = Header(default=None)):
+    user = get_authenticated_user(authorization)
     res = supabase.table("audio_jobs").select("user_id, parameters").eq("id", job_id).execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="Trabajo no encontrado")
 
-    if authorization:
-        user = get_authenticated_user(authorization)
-        if res.data[0].get("user_id") != user["id"] and not _is_admin_user(user):
-            raise HTTPException(status_code=403, detail="No autorizado para editar este proyecto.")
+    if res.data[0].get("user_id") != user["id"] and not _is_admin_user(user):
+        raise HTTPException(status_code=403, detail="No autorizado para editar este proyecto.")
 
     params = res.data[0].get("parameters") or {}
     params["notes"] = req.notes
 
     supabase.table("audio_jobs").update({"parameters": params}).eq("id", job_id).execute()
     return {"saved": True, "notes": req.notes}
-
 
 @app.get("/api/audio/users/{user_id}/jobs")
 def list_user_jobs(user_id: str, authorization: Optional[str] = Header(default=None)):
