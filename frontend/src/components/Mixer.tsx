@@ -10,6 +10,8 @@ import {
 import type { AudioJob } from "../types/audio"
 import { exportCustomMixWav, exportSingleStem, buildStemBlob, triggerDownload, downloadRemoteFile, type ExportFormat } from "../utils/audioExport"
 import { fetchWithStemCache, getStemCacheKey } from "../utils/stemCache"
+import type { StretchNode } from "signalsmith-stretch"
+import { classifyStemBus, createLiveStretchNode } from "../utils/signalsmithEngine"
 const peaksCache = new Map<string, number[]>()
 let sharedDecodeCtx: AudioContext | null = null
 
@@ -823,6 +825,21 @@ export function Mixer({ job }: { job: AudioJob }) {
   const masterGainRef = useRef<GainNode | null>(null)
   const masterAnalyserRef = useRef<AnalyserNode | null>(null)
   const pitchShiftRef = useRef<Tone.PitchShift | null>(null)
+  const vocalBusRef = useRef<GainNode | null>(null)
+  const musicBusRef = useRef<GainNode | null>(null)
+  const percBusRef = useRef<GainNode | null>(null)
+  const vocalBypassGainRef = useRef<GainNode | null>(null)
+  const vocalWetGainRef = useRef<GainNode | null>(null)
+  const musicBypassGainRef = useRef<GainNode | null>(null)
+  const musicWetGainRef = useRef<GainNode | null>(null)
+  const vocalStretchDelayRef = useRef<DelayNode | null>(null)
+  const musicStretchDelayRef = useRef<DelayNode | null>(null)
+  const percDelayRef = useRef<DelayNode | null>(null)
+  const vocalStretchRef = useRef<{ node: StretchNode; latencySec: number } | null>(null)
+  const musicStretchRef = useRef<{ node: StretchNode; latencySec: number } | null>(null)
+  const stretchInitPromiseRef = useRef<Promise<boolean> | null>(null)
+  const liveSemitonesRef = useRef<number>(0)
+  const [pitchEngineStatus, setPitchEngineStatus] = useState<"idle" | "loading" | "wasm" | "fallback">("idle")
   const eqNodesRef = useRef<BiquadFilterNode[]>([])
   const [eqOpen, setEqOpen] = useState(false)
   const [eqEnabled, setEqEnabled] = useState(true)
@@ -900,22 +917,167 @@ export function Mixer({ job }: { job: AudioJob }) {
     setEqEnabled(true)
     setEqGains((prev) => prev.map((g, i) => (i === idx ? val : g)))
   }
+  const ensureWasmStretchNodes = async (ctx: AudioContext): Promise<boolean> => {
+    if (vocalStretchRef.current && musicStretchRef.current) return true
+    if (stretchInitPromiseRef.current) return stretchInitPromiseRef.current
+
+    setPitchEngineStatus("loading")
+    const initPromise = (async () => {
+      try {
+        const [vocal, music] = await Promise.all([
+          createLiveStretchNode(ctx, { isVocal: true }),
+          createLiveStretchNode(ctx, { isVocal: false }),
+        ])
+        vocalStretchRef.current = vocal
+        musicStretchRef.current = music
+
+        if (vocalBusRef.current && vocalWetGainRef.current && vocalStretchDelayRef.current) {
+          vocalBusRef.current.connect(vocal.node)
+          vocal.node.connect(vocalStretchDelayRef.current)
+          vocalStretchDelayRef.current.connect(vocalWetGainRef.current)
+        }
+        if (musicBusRef.current && musicWetGainRef.current && musicStretchDelayRef.current) {
+          musicBusRef.current.connect(music.node)
+          music.node.connect(musicStretchDelayRef.current)
+          musicStretchDelayRef.current.connect(musicWetGainRef.current)
+        }
+        return true
+      } catch (err) {
+        console.warn("[Auralis] Signalsmith WASM fallback a Tone.PitchShift:", err)
+        return false
+      }
+    })()
+
+    stretchInitPromiseRef.current = initPromise
+    const ok = await initPromise
+    if (!ok) {
+      stretchInitPromiseRef.current = null
+      setPitchEngineStatus("fallback")
+    }
+    return ok
+  }
+
+  const syncPitchEngine = async (semitones: number) => {
+    const ctx = playCtxRef.current
+    const vBypass = vocalBypassGainRef.current
+    const vWet = vocalWetGainRef.current
+    const mBypass = musicBypassGainRef.current
+    const mWet = musicWetGainRef.current
+    const pDelay = percDelayRef.current
+    const vDelay = vocalStretchDelayRef.current
+    const mDelay = musicStretchDelayRef.current
+    if (!ctx || !vBypass || !vWet || !mBypass || !mWet || !pDelay || !vDelay || !mDelay) return
+
+    const now = ctx.currentTime
+    if (Math.abs(semitones) < 1e-4) {
+      vBypass.gain.setTargetAtTime(1, now, 0.008)
+      vWet.gain.setTargetAtTime(0, now, 0.008)
+      mBypass.gain.setTargetAtTime(1, now, 0.008)
+      mWet.gain.setTargetAtTime(0, now, 0.008)
+      pDelay.delayTime.setValueAtTime(0, now)
+      if (pitchShiftRef.current) {
+        pitchShiftRef.current.pitch = 0
+        pitchShiftRef.current.wet.value = 0
+      }
+      if (vocalStretchRef.current) {
+        void vocalStretchRef.current.node.schedule({ active: false, semitones: 0 })
+      }
+      if (musicStretchRef.current) {
+        void musicStretchRef.current.node.schedule({ active: false, semitones: 0 })
+      }
+      setPitchEngineStatus("idle")
+      return
+    }
+
+    const ok = await ensureWasmStretchNodes(ctx)
+    const latest = liveSemitonesRef.current
+    if (Math.abs(latest) < 1e-4) {
+      return
+    }
+
+    const t = ctx.currentTime
+    if (ok && vocalStretchRef.current && musicStretchRef.current) {
+      const vLat = vocalStretchRef.current.latencySec
+      const mLat = musicStretchRef.current.latencySec
+      const maxLat = Math.max(vLat, mLat)
+
+      vDelay.delayTime.setValueAtTime(Math.max(0, maxLat - vLat), t)
+      mDelay.delayTime.setValueAtTime(Math.max(0, maxLat - mLat), t)
+      pDelay.delayTime.setValueAtTime(maxLat, t)
+
+      liveSemitonesRef.current = liveSemitones
+      void syncPitchEngine(liveSemitones)
+
+      await Promise.all([
+        vocalStretchRef.current.node.schedule({
+          active: true,
+          semitones: latest,
+          tonalityHz: 8000,
+          formantCompensation: true,
+          formantBaseHz: 0,
+        }),
+        musicStretchRef.current.node.schedule({
+          active: true,
+          semitones: latest,
+          tonalityHz: 8000,
+          formantCompensation: false,
+          formantBaseHz: 0,
+        }),
+      ])
+
+      if (Math.abs(liveSemitonesRef.current) < 1e-4) return
+      const sw = ctx.currentTime
+      vBypass.gain.setTargetAtTime(0, sw, 0.008)
+      vWet.gain.setTargetAtTime(1, sw, 0.008)
+      mBypass.gain.setTargetAtTime(0, sw, 0.008)
+      mWet.gain.setTargetAtTime(1, sw, 0.008)
+      setPitchEngineStatus("wasm")
+    } else if (pitchShiftRef.current) {
+      vBypass.gain.setTargetAtTime(1, t, 0.008)
+      vWet.gain.setTargetAtTime(0, t, 0.008)
+      mBypass.gain.setTargetAtTime(1, t, 0.008)
+      mWet.gain.setTargetAtTime(0, t, 0.008)
+      pDelay.delayTime.setValueAtTime(0, t)
+      pitchShiftRef.current.pitch = latest
+      pitchShiftRef.current.wet.value = 1
+      setPitchEngineStatus("fallback")
+    }
+  }
 
   const attachWebAudioNodes = () => {
     try {
       if (!playCtxRef.current) {
         const toneCtx = Tone.getContext()
         const ctx = toneCtx.rawContext as AudioContext
+        const vocalBus = ctx.createGain()
+        const musicBus = ctx.createGain()
+        const percBus = ctx.createGain()
+
+        const vocalBypass = ctx.createGain()
+        const vocalWet = ctx.createGain()
+        vocalWet.gain.value = 0
+
+        const musicBypass = ctx.createGain()
+        const musicWet = ctx.createGain()
+        musicWet.gain.value = 0
+
+        const vStretchDelay = ctx.createDelay(1.0)
+        const mStretchDelay = ctx.createDelay(1.0)
+        const pDelay = ctx.createDelay(1.0)
+
+        const tonalBypassSum = ctx.createGain()
         const mGain = ctx.createGain()
         const mAnalyser = ctx.createAnalyser()
         mAnalyser.fftSize = 256
-        const shifter = new Tone.PitchShift({
-          pitch: liveSemitones,
+
+        const fallbackShifter = new Tone.PitchShift({
+          pitch: 0,
           windowSize: 0.12,
           delayTime: 0,
           feedback: 0,
-          wet: liveSemitones === 0 ? 0 : 1,
+          wet: 0,
         })
+
         const eqFilters = EQ_BANDS.map((band, idx) => {
           const f = ctx.createBiquadFilter()
           f.type = idx === 0 ? "lowshelf" : idx === EQ_BANDS.length - 1 ? "highshelf" : "peaking"
@@ -924,17 +1086,41 @@ export function Mixer({ job }: { job: AudioJob }) {
           f.gain.value = eqEnabled ? eqGains[idx] : 0
           return f
         })
-        Tone.connect(mGain, shifter)
-        Tone.connect(shifter, eqFilters[0])
+
+        vocalBus.connect(vocalBypass)
+        musicBus.connect(musicBypass)
+        vocalBypass.connect(tonalBypassSum)
+        musicBypass.connect(tonalBypassSum)
+        Tone.connect(tonalBypassSum, fallbackShifter)
+        Tone.connect(fallbackShifter, mGain)
+
+        vocalWet.connect(mGain)
+        musicWet.connect(mGain)
+
+        percBus.connect(pDelay)
+        pDelay.connect(mGain)
+
+        mGain.connect(eqFilters[0])
         for (let i = 0; i < eqFilters.length - 1; i++) {
           eqFilters[i].connect(eqFilters[i + 1])
         }
         eqFilters[eqFilters.length - 1].connect(mAnalyser)
         mAnalyser.connect(ctx.destination)
+
         playCtxRef.current = ctx
+        vocalBusRef.current = vocalBus
+        musicBusRef.current = musicBus
+        percBusRef.current = percBus
+        vocalBypassGainRef.current = vocalBypass
+        vocalWetGainRef.current = vocalWet
+        musicBypassGainRef.current = musicBypass
+        musicWetGainRef.current = musicWet
+        vocalStretchDelayRef.current = vStretchDelay
+        musicStretchDelayRef.current = mStretchDelay
+        percDelayRef.current = pDelay
         masterGainRef.current = mGain
         masterAnalyserRef.current = mAnalyser
-        pitchShiftRef.current = shifter
+        pitchShiftRef.current = fallbackShifter
         eqNodesRef.current = eqFilters
       }
       const ctx = playCtxRef.current
@@ -958,20 +1144,33 @@ export function Mixer({ job }: { job: AudioJob }) {
           const analyser = ctx.createAnalyser()
           analyser.fftSize = 256
 
+          const busType = classifyStemBus(stem)
+          const targetBus =
+            busType === "vocal"
+              ? vocalBusRef.current
+              : busType === "perc"
+                ? percBusRef.current
+                : musicBusRef.current
+
           src.connect(lowFilter)
           lowFilter.connect(highFilter)
           highFilter.connect(gain)
           gain.connect(panner)
           panner.connect(analyser)
-          analyser.connect(mGain)
+          analyser.connect(targetBus || mGain)
 
           nodesRef.current[stem] = { gain, panner, lowFilter, highFilter, analyser }
         }
       })
+
+      if (Math.abs(liveSemitonesRef.current) > 1e-4) {
+        void syncPitchEngine(liveSemitonesRef.current)
+      }
     } catch {
       // Fallback silencioso a audio nativo
     }
   }
+  
 
   useEffect(() => {
     Object.values(audioRefs.current).forEach((a) => a.pause())
@@ -1430,20 +1629,26 @@ export function Mixer({ job }: { job: AudioJob }) {
             />
           )}
 
-          {liveSemitones !== 0 && (
+{liveSemitones !== 0 && (
             <div className="md:col-span-12 rounded-lg border border-violet-400/25 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200 flex flex-wrap items-center justify-between gap-2">
               <span>
-                <strong>Vista previa en vivo ({liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st{newKey ? ` · ${newKey}` : ""}):</strong>{" "}
-                el cambio de tono en tiempo real sirve como referencia rápida y puede sonar algo artificial. Si este es el tono que quieres, vuelve a procesar la canción arriba marcando{" "}
-                <span className="font-mono font-semibold text-white">
-                  {liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st
-                </span>{" "}
-                para renderizarla con la mejor calidad de estudio.
+                <strong>
+                  {pitchEngineStatus === "wasm"
+                    ? "Signalsmith Stretch WASM activo"
+                    : pitchEngineStatus === "loading"
+                      ? "Cargando motor Signalsmith WASM..."
+                      : pitchEngineStatus === "fallback"
+                        ? "Modo respaldo (Tone.PitchShift)"
+                        : "Cambio de tono activo"}{" "}
+                  ({liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st{newKey ? ` · ${newKey}` : ""}):
+                </strong>{" "}
+                voces con preservación de formantes; batería, piezas DrumSep y click_track se mantienen en su afinación original con compensación de latencia. Para cambios extremos (≥5 st), también puedes renderizar con Rubber Band en el servidor.
               </span>
             </div>
           )}
         </div>
       )}
+
 
       {job.status === "completed" && vocalRange && (
         <div className="bg-amber-500/10 border border-amber-500/25 rounded-xl p-3 text-xs text-amber-200">

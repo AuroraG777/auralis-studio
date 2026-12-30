@@ -1,7 +1,7 @@
 import * as Tone from "tone"
 import { Mp3Encoder } from "@breezystack/lamejs"
 import { fetchWithStemCache } from "./stemCache"
-
+import { classifyStemBus, isShowLrClickStem, stretchAudioBuffer } from "./signalsmithEngine"
 
 export type ExportFormat = "mp3" | "wav" | "flac"
 
@@ -110,53 +110,52 @@ export async function downloadRemoteFile(url: string, downloadName: string) {
   triggerDownload(blob, downloadName)
 }
 
-async function renderMixBuffer(
-  decoded: { name: string; buffer: AudioBuffer; gain: number }[],
-  livePitch = 0,
-  liveTempo = 1.0
+async function processStemFallback(
+  stemName: string,
+  buffer: AudioBuffer,
+  livePitch: number,
+  liveTempo: number
 ): Promise<AudioBuffer> {
-  const sampleRate = decoded[0].buffer.sampleRate
-  const maxDuration = Math.max(...decoded.map((d) => d.buffer.duration))
-  const needsLiveFx = Math.abs(livePitch) > 1e-4 || Math.abs(liveTempo - 1.0) > 1e-4
-
-  if (!needsLiveFx) {
-    const maxLength = Math.max(...decoded.map((d) => d.buffer.length))
-    const offline = new OfflineAudioContext(2, maxLength, sampleRate)
-    for (const { buffer, gain: g } of decoded) {
-      const source = offline.createBufferSource()
-      source.buffer = buffer
-      const gainNode = offline.createGain()
-      gainNode.gain.value = g
-      source.connect(gainNode)
-      gainNode.connect(offline.destination)
-      source.start(0)
-    }
-    return offline.startRendering()
-  }
-
+  const bus = classifyStemBus(stemName)
+  const effectivePitch = bus === "perc" && !isShowLrClickStem(stemName) ? 0 : livePitch
   const safeTempo = Math.max(0.5, Math.min(2.0, liveTempo))
-  const outDuration = maxDuration / safeTempo + 0.15
+  const needsFx = Math.abs(effectivePitch) > 1e-4 || Math.abs(safeTempo - 1.0) > 1e-4
+  if (!needsFx) return buffer
+
+  const outDuration = buffer.duration / safeTempo + 0.12
   const toneBuffer = await Tone.Offline(({ destination }) => {
     const pitchNode = new Tone.PitchShift({
-      pitch: livePitch,
-      windowSize: 0.1,
+      pitch: effectivePitch,
+      windowSize: 0.12,
       delayTime: 0,
       feedback: 0,
-      wet: Math.abs(livePitch) > 1e-4 ? 1 : 0,
+      wet: Math.abs(effectivePitch) > 1e-4 ? 1 : 0,
     }).connect(destination)
 
-    for (const { buffer, gain: g } of decoded) {
-      const player = new Tone.Player(buffer)
-      player.playbackRate = safeTempo
-      const gainNode = new Tone.Gain(g).connect(pitchNode)
-      player.connect(gainNode)
-      player.start(0)
-    }
-  }, outDuration, 2, sampleRate)
+    const player = new Tone.Player(buffer)
+    player.playbackRate = safeTempo
+    player.connect(pitchNode)
+    player.start(0)
+  }, outDuration, Math.min(2, buffer.numberOfChannels), buffer.sampleRate)
 
   const raw = toneBuffer.get()
-  if (!raw) throw new Error("Error al renderizar el audio con efectos en vivo.")
+  if (!raw) throw new Error(`Error al renderizar ${stemName}.`)
   return raw
+}
+
+async function processStemBuffer(
+  stemName: string,
+  buffer: AudioBuffer,
+  livePitch: number,
+  liveTempo: number,
+  targetCtx: BaseAudioContext
+): Promise<AudioBuffer> {
+  try {
+    return await stretchAudioBuffer(buffer, stemName, livePitch, liveTempo, targetCtx)
+  } catch (err) {
+    console.warn(`[Auralis] Signalsmith offline fallback en "${stemName}":`, err)
+    return processStemFallback(stemName, buffer, livePitch, liveTempo)
+  }
 }
 
 export async function exportCustomMixWav(
@@ -182,23 +181,67 @@ export async function exportCustomMixWav(
 
   const AudioCtx = getAudioContextConstructor()
   const decodeCtx = new AudioCtx()
-  const decoded: { name: string; buffer: AudioBuffer; gain: number }[] = []
 
+  let rendered: AudioBuffer
   try {
+    let sampleRate = 0
+    let maxLength = 0
+    let mixLeft = new Float32Array(0)
+    let mixRight = new Float32Array(0)
+
     for (const [name, url] of activeStems) {
-      const res = await fetch(url)
+      const res = await fetchWithStemCache(url)
       if (!res.ok) {
         throw new Error(`No se pudo cargar ${name} (HTTP ${res.status}).`)
       }
       const arr = await res.arrayBuffer()
-      const audioBuffer = await decodeCtx.decodeAudioData(arr)
-      decoded.push({ name, buffer: audioBuffer, gain: volumes[name] ?? 1 })
+      const decoded = await decodeCtx.decodeAudioData(arr)
+      const processed = await processStemBuffer(name, decoded, livePitch, liveTempo, decodeCtx)
+
+      if (sampleRate === 0) sampleRate = processed.sampleRate
+      const len = processed.length
+      if (len > maxLength) {
+        const nextLeft = new Float32Array(len)
+        const nextRight = new Float32Array(len)
+        nextLeft.set(mixLeft)
+        nextRight.set(mixRight)
+        mixLeft = nextLeft
+        mixRight = nextRight
+        maxLength = len
+      }
+
+      const gain = volumes[name] ?? 1
+      const ch0 = processed.getChannelData(0)
+      const ch1 = processed.numberOfChannels > 1 ? processed.getChannelData(1) : ch0
+
+      for (let i = 0; i < len; i++) {
+        mixLeft[i] += ch0[i] * gain
+        mixRight[i] += ch1[i] * gain
+      }
     }
+
+    let peak = 0
+    for (let i = 0; i < maxLength; i++) {
+      const al = Math.abs(mixLeft[i])
+      const ar = Math.abs(mixRight[i])
+      if (al > peak) peak = al
+      if (ar > peak) peak = ar
+    }
+    if (peak > 0.99) {
+      const scale = 0.99 / peak
+      for (let i = 0; i < maxLength; i++) {
+        mixLeft[i] *= scale
+        mixRight[i] *= scale
+      }
+    }
+
+    rendered = decodeCtx.createBuffer(2, Math.max(1, maxLength), sampleRate || 44100)
+    rendered.getChannelData(0).set(mixLeft)
+    rendered.getChannelData(1).set(mixRight)
   } finally {
     await decodeCtx.close()
   }
 
-  const rendered = await renderMixBuffer(decoded, livePitch, liveTempo)
   const outExt: "mp3" | "wav" = format === "mp3" ? "mp3" : "wav"
   const blob = outExt === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
   const pitchTag = Math.abs(livePitch) > 1e-4 ? `_${livePitch > 0 ? "+" : ""}${livePitch}st` : ""
@@ -212,8 +255,11 @@ export async function buildStemBlob(
   livePitch = 0,
   liveTempo = 1.0
 ): Promise<{ blob: Blob; ext: "mp3" | "wav" | "flac" }> {
-  const needsLiveFx = Math.abs(livePitch) > 1e-4 || Math.abs(liveTempo - 1.0) > 1e-4
-  const res = await fetch(url)
+  const bus = classifyStemBus(stemName)
+  const effectivePitch = bus === "perc" && !isShowLrClickStem(stemName) ? 0 : livePitch
+  const needsLiveFx = Math.abs(effectivePitch) > 1e-4 || Math.abs(liveTempo - 1.0) > 1e-4
+
+  const res = await fetchWithStemCache(url)
   if (!res.ok) {
     throw new Error(`No se pudo descargar ${stemName} (HTTP ${res.status}).`)
   }
@@ -224,19 +270,15 @@ export async function buildStemBlob(
 
   const AudioCtx = getAudioContextConstructor()
   const decodeCtx = new AudioCtx()
-  let audioBuffer: AudioBuffer
+  let rendered: AudioBuffer
   try {
     const arr = await res.arrayBuffer()
-    audioBuffer = await decodeCtx.decodeAudioData(arr)
+    const audioBuffer = await decodeCtx.decodeAudioData(arr)
+    rendered = await processStemBuffer(stemName, audioBuffer, livePitch, liveTempo, decodeCtx)
   } finally {
     await decodeCtx.close()
   }
 
-  const rendered = await renderMixBuffer(
-    [{ name: stemName, buffer: audioBuffer, gain: 1 }],
-    livePitch,
-    liveTempo
-  )
   const outExt: "mp3" | "wav" = format === "mp3" ? "mp3" : "wav"
   const blob = outExt === "mp3" ? encodeMp3(rendered, 320) : encodeWav(rendered)
   return { blob, ext: outExt }
