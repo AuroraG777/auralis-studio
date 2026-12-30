@@ -419,8 +419,9 @@ export async function exportExerciseMp3(params: {
   bpm: number
   subdivision: Subdivision
   mode: PlayMode
+  guideDuringRepeat?: boolean
 }): Promise<void> {
-  const { pattern, phrases, bpm, subdivision, mode } = params
+  const { pattern, phrases, bpm, subdivision, mode, guideDuringRepeat = true } = params
   if (!phrases.length) throw new Error('No hay frases para exportar.')
 
   const stepSec = (60 / bpm) * (subdivision === '16n' ? 0.25 : 0.5)
@@ -442,7 +443,7 @@ export async function exportExerciseMp3(params: {
     let phraseDur = 0
     phrase.notes.forEach((midi, idx) => {
       const dur = idx === phrase.notes.length - 1 ? stepSec * 1.9 : stepSec * 0.96
-      events.push({ type: 'note', freq: midiToFreq(midi), start: cursor, dur })
+      events.push({ type: 'note', freq: midiToFreq(midi), start: cursor, dur, gain: 0.24 })
       const advance = idx === phrase.notes.length - 1 ? stepSec * 2 : stepSec
       cursor += advance
       phraseDur += advance
@@ -462,6 +463,15 @@ export async function exportExerciseMp3(params: {
       for (let b = 1; b < snappedBeats; b++) {
         events.push({ type: 'tick', start: repeatStart + b * beatSec, dur: 0.05, accent: false, freq: 680, gain: 0.08 })
       }
+      if (guideDuringRepeat) {
+        let repCursor = repeatStart
+        phrase.notes.forEach((midi, idx) => {
+          const isLast = idx === phrase.notes.length - 1
+          const dur = isLast ? stepSec * 1.9 : stepSec * 0.96
+          events.push({ type: 'note', freq: midiToFreq(midi), start: repCursor, dur, gain: 0.18 })
+          repCursor += isLast ? stepSec * 2 : stepSec
+        })
+      }
       cursor = repeatStart + snappedBeats * beatSec + gapBetweenPhrases
     } else {
       cursor += gapBetweenPhrases
@@ -477,7 +487,7 @@ export async function exportExerciseMp3(params: {
   for (const ev of events) {
     if (ev.start >= totalSec - 0.1) break
     if (ev.type === 'note' && ev.freq) {
-      scheduleWarmNote(offline, master, ev.freq, ev.start, ev.dur, 0.24)
+      scheduleWarmNote(offline, master, ev.freq, ev.start, ev.dur, ev.gain ?? 0.24)
     } else if (ev.type === 'tick') {
       scheduleClickTick(offline, master, ev.start, Boolean(ev.accent), {
         freq: ev.freq,
@@ -488,7 +498,7 @@ export async function exportExerciseMp3(params: {
 
   const rendered = await offline.startRendering()
   const blob = encodeStereoMp3(rendered, 128)
-  const modeTag = mode === 'listen_repeat' ? '_eco_123' : ''
+  const modeTag = mode === 'listen_repeat' ? (guideDuringRepeat ? '_eco_guia' : '_eco_123') : ''
   const firstNote = phrases[0].rootName
   const lastNote = phrases[phrases.length - 1].rootName
   triggerDownload(blob, `auralis_vocalgym_${pattern.id}_${firstNote}-${lastNote}_${bpm}bpm${modeTag}.mp3`)

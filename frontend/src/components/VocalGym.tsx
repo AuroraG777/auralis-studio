@@ -14,6 +14,10 @@ import {
   Loader2,
   Trash2,
   Trophy,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react'
 import {
   VOCAL_PATTERNS,
@@ -32,6 +36,7 @@ import {
   type PlayMode,
   type Subdivision,
 } from '../utils/vocalGymPatterns'
+import { startMicPitchMonitor, type PitchReading } from '../utils/pitchDetector'
 
 interface SavedRange {
   low: number
@@ -46,6 +51,7 @@ interface BreathRecord {
 
 const RANGE_STORAGE_KEY = 'auralis_vocal_gym_range_v1'
 const BREATH_STORAGE_KEY = 'auralis_vocal_gym_breath_v1'
+const HOLD_TO_LOCK_MS = 750
 
 const CATEGORY_TABS: { id: PatternCategory; label: string }[] = [
   { id: 'all', label: 'Todos' },
@@ -55,7 +61,6 @@ const CATEGORY_TABS: { id: PatternCategory; label: string }[] = [
 ]
 
 const NOTE_OPTIONS = Array.from({ length: 49 }, (_, i) => 36 + i)
-
 const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11])
 
 function loadSavedRange(): SavedRange | null {
@@ -109,6 +114,7 @@ export function VocalGym() {
   const [subdivision, setSubdivision] = useState<Subdivision>(initialUrl.subdivision || '8n')
   const [direction, setDirection] = useState<PlayDirection>(initialUrl.direction || 'up_down')
   const [mode, setMode] = useState<PlayMode>(initialUrl.mode || 'listen_repeat')
+  const [guideDuringRepeat, setGuideDuringRepeat] = useState<boolean>(true)
 
   const [isPlaying, setIsPlaying] = useState(false)
   const [activeMidi, setActiveMidi] = useState<number | null>(null)
@@ -127,6 +133,14 @@ export function VocalGym() {
   const [breathRecords, setBreathRecords] = useState<BreathRecord[]>(() => loadBreathRecords())
   const [rangePickTarget, setRangePickTarget] = useState<'low' | 'high' | null>(null)
 
+  // Detección de afinación y rango por micrófono
+  const [micActive, setMicActive] = useState(false)
+  const [micReading, setMicReading] = useState<PitchReading | null>(null)
+  const [micError, setMicError] = useState<string | null>(null)
+  const [rangeMicTarget, setRangeMicTarget] = useState<'low' | 'high' | null>(null)
+  const [holdProgress, setHoldProgress] = useState(0)
+  const [micSavedMsg, setMicSavedMsg] = useState<string | null>(null)
+
   const audioCtxRef = useRef<AudioContext | null>(null)
   const sessionGainRef = useRef<GainNode | null>(null)
   const activeSourcesRef = useRef<OscillatorNode[]>([])
@@ -135,6 +149,145 @@ export function VocalGym() {
   const playingRef = useRef(false)
   const breathStartRef = useRef(0)
   const breathRafRef = useRef<number | null>(null)
+
+  const micCleanupRef = useRef<(() => void) | null>(null)
+  const rangeMicTargetRef = useRef<'low' | 'high' | null>(null)
+  const lowMidiRef = useRef(lowMidi)
+  const highMidiRef = useRef(highMidi)
+  const micHoldRef = useRef<{ midi: number | null; sinceMs: number; lastSeenMs: number }>({
+    midi: null,
+    sinceMs: 0,
+    lastSeenMs: 0,
+  })
+
+  useEffect(() => {
+    rangeMicTargetRef.current = rangeMicTarget
+  }, [rangeMicTarget])
+
+  useEffect(() => {
+    lowMidiRef.current = lowMidi
+    highMidiRef.current = highMidi
+  }, [lowMidi, highMidi])
+
+  const persistRange = useCallback((nextLow: number, nextHigh: number) => {
+    const safeLow = Math.max(36, Math.min(83, nextLow))
+    const safeHigh = Math.max(safeLow + 1, Math.min(84, nextHigh))
+    setLowMidi(safeLow)
+    setHighMidi(safeHigh)
+    const next = { low: safeLow, high: safeHigh }
+    setSavedRange(next)
+    try {
+      localStorage.setItem(RANGE_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      // ignore
+    }
+    return next
+  }, [])
+
+  const stopMic = useCallback(() => {
+    if (micCleanupRef.current) {
+      micCleanupRef.current()
+      micCleanupRef.current = null
+    }
+    setMicActive(false)
+    setMicReading(null)
+    setRangeMicTarget(null)
+    rangeMicTargetRef.current = null
+    micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
+    setHoldProgress(0)
+  }, [])
+
+  const startMic = useCallback(async () => {
+    if (micCleanupRef.current) return true
+    setMicError(null)
+    let failed = false
+    const cleanup = await startMicPitchMonitor({
+      onError: (msg) => {
+        failed = true
+        setMicError(msg)
+        setMicActive(false)
+        setRangeMicTarget(null)
+        rangeMicTargetRef.current = null
+      },
+      onPitch: (reading) => {
+        setMicReading(reading)
+        const target = rangeMicTargetRef.current
+        if (!target) return
+
+        const now = performance.now()
+        if (!reading || reading.clarity < 0.65 || reading.roundedMidi < 36 || reading.roundedMidi > 84) {
+          if (micHoldRef.current.midi !== null && now - micHoldRef.current.lastSeenMs > 220) {
+            micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
+            setHoldProgress(0)
+          }
+          return
+        }
+
+        if (micHoldRef.current.midi !== reading.roundedMidi) {
+          micHoldRef.current = { midi: reading.roundedMidi, sinceMs: now, lastSeenMs: now }
+          setHoldProgress(0)
+          return
+        }
+
+        micHoldRef.current.lastSeenMs = now
+        const elapsed = now - micHoldRef.current.sinceMs
+        const prog = Math.min(1, elapsed / HOLD_TO_LOCK_MS)
+        setHoldProgress(prog)
+
+        if (elapsed >= HOLD_TO_LOCK_MS) {
+          const detected = reading.roundedMidi
+          if (target === 'low') {
+            const nextHigh = detected >= highMidiRef.current - 3 ? Math.min(84, detected + 7) : highMidiRef.current
+            const saved = persistRange(detected, nextHigh)
+            setMicSavedMsg(`Nota grave guardada: ${midiToNote(saved.low)}`)
+          } else {
+            const nextLow = detected <= lowMidiRef.current + 3 ? Math.max(36, detected - 7) : lowMidiRef.current
+            const saved = persistRange(nextLow, detected)
+            setMicSavedMsg(`Nota aguda guardada: ${midiToNote(saved.high)}`)
+          }
+          rangeMicTargetRef.current = null
+          setRangeMicTarget(null)
+          micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
+          setHoldProgress(0)
+          window.setTimeout(() => setMicSavedMsg(null), 3500)
+        }
+      },
+    })
+
+    if (failed) return false
+    micCleanupRef.current = cleanup
+    setMicActive(true)
+    return true
+  }, [persistRange])
+
+  const toggleMic = useCallback(() => {
+    if (micActive) {
+      stopMic()
+    } else {
+      void startMic()
+    }
+  }, [micActive, stopMic, startMic])
+
+  const toggleRangeMicDetect = useCallback(
+    async (target: 'low' | 'high') => {
+      if (rangeMicTarget === target) {
+        setRangeMicTarget(null)
+        rangeMicTargetRef.current = null
+        micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
+        setHoldProgress(0)
+        return
+      }
+      setRangePickTarget(null)
+      setMicSavedMsg(null)
+      const ok = await startMic()
+      if (!ok) return
+      micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
+      setHoldProgress(0)
+      rangeMicTargetRef.current = target
+      setRangeMicTarget(target)
+    },
+    [rangeMicTarget, startMic]
+  )
 
   const ensureAudioCtx = useCallback((): AudioContext => {
     if (!audioCtxRef.current) {
@@ -203,16 +356,18 @@ export function VocalGym() {
       playingRef.current = false
       clearScheduledTimers()
       killAudioSession()
+      stopMic()
       if (breathRafRef.current !== null) cancelAnimationFrame(breathRafRef.current)
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {})
         audioCtxRef.current = null
       }
     }
-  }, [clearScheduledTimers, killAudioSession])
+  }, [clearScheduledTimers, killAudioSession, stopMic])
 
   const switchSubTab = (next: 'runs' | 'warmup' | 'breath') => {
     if (next !== 'runs') stopSequence()
+    if (next !== subTab && micActive) stopMic()
     setSubTab(next)
   }
 
@@ -350,6 +505,42 @@ export function VocalGym() {
           }, Math.max(0, Math.round(repeatStartSec * 1000)))
         )
 
+        let repCursor = repeatStartSec
+        phrase.notes.forEach((midi, nIdx) => {
+          const isLast = nIdx === phrase.notes.length - 1
+          const noteDur = isLast ? stepSec * 1.9 : stepSec * 0.94
+          const adv = isLast ? stepSec * 2 : stepSec
+          const noteStartSec = repCursor
+
+          if (guideDuringRepeat) {
+            const noteNodes = scheduleWarmNote(
+              ctx,
+              sessionGain,
+              midiToFreq(midi),
+              baseCtxTime + noteStartSec,
+              noteDur,
+              0.18
+            )
+            activeSourcesRef.current.push(...noteNodes)
+          }
+
+          timersRef.current.push(
+            window.setTimeout(() => {
+              if (!isCurrentRun()) return
+              setActiveMidi(midi)
+            }, Math.max(0, Math.round(noteStartSec * 1000)))
+          )
+
+          repCursor += adv
+        })
+
+        timersRef.current.push(
+          window.setTimeout(() => {
+            if (!isCurrentRun()) return
+            setActiveMidi(null)
+          }, Math.max(0, Math.round(repCursor * 1000)))
+        )
+
         offsetSec = repeatStartSec + snappedBeats * beatSec + gapBetweenPhrases
       } else {
         offsetSec += gapBetweenPhrases
@@ -362,14 +553,14 @@ export function VocalGym() {
         stopSequence()
       }, Math.max(0, Math.round((offsetSec + 0.15) * 1000)))
     )
-  }, [phrases, bpm, subdivision, mode, ensureAudioCtx, stopSequence])
+  }, [phrases, bpm, subdivision, mode, guideDuringRepeat, ensureAudioCtx, stopSequence])
 
   useEffect(() => {
     if (isPlaying) {
       stopSequence()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [patternId, lowMidi, highMidi, bpm, subdivision, direction, mode])
+  }, [patternId, lowMidi, highMidi, bpm, subdivision, direction, mode, guideDuringRepeat])
 
   const auditionNote = useCallback(
     (midi: number) => {
@@ -381,41 +572,21 @@ export function VocalGym() {
       }, 360)
 
       if (rangePickTarget === 'low') {
-        const nextLow = Math.min(midi, highMidi - 4)
-        setLowMidi(nextLow)
-        const nextSaved = { low: nextLow, high: highMidi }
-        setSavedRange(nextSaved)
-        try {
-          localStorage.setItem(RANGE_STORAGE_KEY, JSON.stringify(nextSaved))
-        } catch {
-          // ignore
-        }
+        const nextHigh = midi >= highMidi - 3 ? Math.min(84, midi + 7) : highMidi
+        persistRange(midi, nextHigh)
         setRangePickTarget(null)
       } else if (rangePickTarget === 'high') {
-        const nextHigh = Math.max(midi, lowMidi + 4)
-        setHighMidi(nextHigh)
-        const nextSaved = { low: lowMidi, high: nextHigh }
-        setSavedRange(nextSaved)
-        try {
-          localStorage.setItem(RANGE_STORAGE_KEY, JSON.stringify(nextSaved))
-        } catch {
-          // ignore
-        }
+        const nextLow = midi <= lowMidi + 3 ? Math.max(36, midi - 7) : lowMidi
+        persistRange(nextLow, midi)
         setRangePickTarget(null)
       }
     },
-    [ensureAudioCtx, rangePickTarget, lowMidi, highMidi]
+    [ensureAudioCtx, rangePickTarget, lowMidi, highMidi, persistRange]
   )
 
   const handleSaveCurrentRange = () => {
     if (highMidi <= lowMidi) return
-    const next = { low: lowMidi, high: highMidi }
-    setSavedRange(next)
-    try {
-      localStorage.setItem(RANGE_STORAGE_KEY, JSON.stringify(next))
-    } catch {
-      // ignore
-    }
+    persistRange(lowMidi, highMidi)
   }
 
   const handleCopyLink = async () => {
@@ -446,6 +617,7 @@ export function VocalGym() {
         bpm,
         subdivision,
         mode,
+        guideDuringRepeat,
       })
     } catch (err) {
       alert(err instanceof Error ? err.message : 'No se pudo exportar el ejercicio en MP3.')
@@ -578,6 +750,11 @@ export function VocalGym() {
   const warmupProgress = activeWarmup
     ? ((activeWarmup.durationSec - warmupLeft) / activeWarmup.durationSec) * 100
     : 0
+
+  const pitchDiffCents =
+    micReading && activeMidi !== null ? Math.round((micReading.midi - activeMidi) * 100) : null
+  const sungMidi = micReading ? micReading.roundedMidi : null
+  const tunerOffsetPct = micReading ? Math.max(4, Math.min(96, 50 + (micReading.cents / 50) * 46)) : 50
 
   return (
     <section className="space-y-5">
@@ -840,28 +1017,60 @@ export function VocalGym() {
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.07]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1 p-1 rounded-xl bg-black/40 border border-white/[0.07]">
+                    <button
+                      type="button"
+                      onClick={() => setMode('listen_repeat')}
+                      className={`px-3 py-1.5 rounded-lg text-xs transition cursor-pointer ${
+                        mode === 'listen_repeat'
+                          ? 'bg-violet-500/25 text-white border border-violet-400/40'
+                          : 'text-zinc-400 hover:text-white border border-transparent'
+                      }`}
+                    >
+                      Escucha → 1,2,3 → Repite
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode('continuous')}
+                      className={`px-3 py-1.5 rounded-lg text-xs transition cursor-pointer ${
+                        mode === 'continuous'
+                          ? 'bg-violet-500/25 text-white border border-violet-400/40'
+                          : 'text-zinc-400 hover:text-white border border-transparent'
+                      }`}
+                    >
+                      Continuo
+                    </button>
+                  </div>
+
+                  {mode === 'listen_repeat' && (
+                    <button
+                      type="button"
+                      onClick={() => setGuideDuringRepeat((v) => !v)}
+                      title="Reproducir la melodía de guía mientras cantas en tu turno"
+                      className={`px-3 py-1.5 rounded-xl text-xs border flex items-center gap-1.5 transition cursor-pointer ${
+                        guideDuringRepeat
+                          ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                          : 'bg-black/40 border-white/[0.08] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {guideDuringRepeat ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                      <span>{guideDuringRepeat ? 'Guía al cantar' : 'Solo click'}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => setMode('listen_repeat')}
-                    className={`px-3 py-1.5 rounded-lg text-xs transition cursor-pointer ${
-                      mode === 'listen_repeat'
-                        ? 'bg-violet-500/25 text-white border border-violet-400/40'
-                        : 'text-zinc-400 hover:text-white border border-transparent'
+                    onClick={toggleMic}
+                    title="Usa audífonos para que el micrófono capte solo tu voz"
+                    className={`px-3 py-1.5 rounded-xl text-xs border flex items-center gap-1.5 transition cursor-pointer ${
+                      micActive
+                        ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                        : 'bg-black/40 border-white/[0.08] text-zinc-400 hover:text-white'
                     }`}
                   >
-                    Escucha → 1,2,3 → Repite
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMode('continuous')}
-                    className={`px-3 py-1.5 rounded-lg text-xs transition cursor-pointer ${
-                      mode === 'continuous'
-                        ? 'bg-violet-500/25 text-white border border-violet-400/40'
-                        : 'text-zinc-400 hover:text-white border border-transparent'
-                    }`}
-                  >
-                    Continuo
+                    {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                    <span>{micActive ? 'Mic activo' : 'Afinador mic'}</span>
                   </button>
                 </div>
 
@@ -885,6 +1094,12 @@ export function VocalGym() {
                 </div>
               </div>
 
+              {micError && (
+                <div className="rounded-lg bg-rose-500/10 border border-rose-400/35 px-3 py-2 text-xs text-rose-200">
+                  {micError}
+                </div>
+              )}
+
               {rangeWarning && (
                 <div className="rounded-lg bg-amber-500/10 border border-amber-400/30 px-3 py-2 text-xs text-amber-200">
                   {rangeWarning}
@@ -907,13 +1122,32 @@ export function VocalGym() {
                         : phase === 'countin' && countInBeat !== null
                           ? `Prepárate para entrar: ${countInBeat} de 3...`
                           : phase === 'repeat'
-                            ? '¡Tu turno! Repite la frase'
+                            ? guideDuringRepeat
+                              ? '¡Tu turno! Canta junto a la guía'
+                              : '¡Tu turno! Repite la frase solo con el pulso'
                             : `${phrases.length} frases preparadas (${midiToNote(lowMidi)}–${midiToNote(highMidi)})`}
                     </div>
                     <div className="text-[11px] text-zinc-400 font-mono">
                       Frase {Math.min(activePhraseIdx + 1, phrases.length)} / {phrases.length}
-                      {activeMidi !== null ? ` · Nota actual: ${midiToNote(activeMidi)}` : ''}
-                      {phase === 'countin' ? ' · Respira y entra en el pulso agudo' : ''}
+                      {activeMidi !== null ? ` · Guía: ${midiToNote(activeMidi)}` : ''}
+                      {micActive && micReading ? ` · Tu voz: ${micReading.noteName}` : ''}
+                      {pitchDiffCents !== null && (
+                        <span
+                          className={
+                            Math.abs(pitchDiffCents) <= 35
+                              ? ' text-emerald-300'
+                              : ' text-amber-300'
+                          }
+                        >
+                          {Math.abs(pitchDiffCents) <= 35
+                            ? ' (Afinado)'
+                            : Math.abs(pitchDiffCents) >= 150
+                              ? ' (Otra nota)'
+                              : pitchDiffCents > 0
+                                ? ` (+${pitchDiffCents}¢ alta)`
+                                : ` (${pitchDiffCents}¢ baja)`}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -961,14 +1195,17 @@ export function VocalGym() {
               </div>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>Toca cualquier tecla para escuchar la nota de referencia</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <span>Toca cualquier tecla para escuchar la referencia · con el mic activo usa audífonos</span>
                   <div className="flex items-center gap-3">
                     <span className="flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded-sm bg-violet-500 inline-block" /> Nota activa
+                      <span className="w-2.5 h-2.5 rounded-sm bg-violet-500 inline-block" /> Escucha
                     </span>
                     <span className="flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400 inline-block" /> Tónica
+                      <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400 inline-block" /> Canta / Tónica
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="w-2.5 h-2.5 rounded-full bg-sky-400 inline-block" /> Tu voz (mic)
                     </span>
                   </div>
                 </div>
@@ -981,9 +1218,12 @@ export function VocalGym() {
                     {pianoLayout.whiteKeys.map((k) => {
                       const isActive = activeMidi === k.midi
                       const isRoot = currentPhrase?.rootMidi === k.midi
+                      const isSung = micActive && sungMidi === k.midi
                       const inRange = k.midi >= lowMidi && k.midi <= highMidi
                       const fill = isActive
-                        ? '#8B5CF6'
+                        ? phase === 'repeat'
+                          ? '#10B981'
+                          : '#8B5CF6'
                         : isRoot
                           ? '#A7F3D0'
                           : inRange
@@ -1001,7 +1241,17 @@ export function VocalGym() {
                             stroke="#18181B"
                             strokeWidth={1}
                           />
-                          {(k.midi % 12 === 0 || isRoot || isActive) && (
+                          {isSung && (
+                            <circle
+                              cx={k.x + pianoLayout.WHITE_W / 2}
+                              cy={pianoLayout.WHITE_H - 26}
+                              r={6.5}
+                              fill="#38BDF8"
+                              stroke="#082F49"
+                              strokeWidth={2}
+                            />
+                          )}
+                          {(k.midi % 12 === 0 || isRoot || isActive || isSung) && (
                             <text
                               x={k.x + pianoLayout.WHITE_W / 2}
                               y={pianoLayout.WHITE_H - 8}
@@ -1020,21 +1270,37 @@ export function VocalGym() {
                     {pianoLayout.blackKeys.map((k) => {
                       const isActive = activeMidi === k.midi
                       const isRoot = currentPhrase?.rootMidi === k.midi
-                      const fill = isActive ? '#A78BFA' : isRoot ? '#10B981' : '#18181B'
+                      const isSung = micActive && sungMidi === k.midi
+                      const fill = isActive
+                        ? phase === 'repeat'
+                          ? '#34D399'
+                          : '#A78BFA'
+                        : isRoot
+                          ? '#10B981'
+                          : '#18181B'
                       return (
-                        <rect
-                          key={k.midi}
-                          x={k.x}
-                          y={1}
-                          width={pianoLayout.BLACK_W}
-                          height={pianoLayout.BLACK_H}
-                          rx={3}
-                          fill={fill}
-                          stroke="#09090B"
-                          strokeWidth={1}
-                          onClick={() => auditionNote(k.midi)}
-                          className="cursor-pointer"
-                        />
+                        <g key={k.midi} onClick={() => auditionNote(k.midi)} className="cursor-pointer">
+                          <rect
+                            x={k.x}
+                            y={1}
+                            width={pianoLayout.BLACK_W}
+                            height={pianoLayout.BLACK_H}
+                            rx={3}
+                            fill={fill}
+                            stroke="#09090B"
+                            strokeWidth={1}
+                          />
+                          {isSung && (
+                            <circle
+                              cx={k.x + pianoLayout.BLACK_W / 2}
+                              cy={pianoLayout.BLACK_H - 14}
+                              r={5}
+                              fill="#38BDF8"
+                              stroke="#082F49"
+                              strokeWidth={1.5}
+                            />
+                          )}
+                        </g>
                       )
                     })}
                   </svg>
@@ -1231,45 +1497,180 @@ export function VocalGym() {
           </div>
 
           <div className="lg:col-span-6 glass-panel rounded-2xl p-6 space-y-5">
-            <div>
-              <h2 className="text-base font-semibold text-white">Define tu rango cómodo</h2>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Se guarda en este navegador (localStorage) y se aplica al botón <strong>Mi rango</strong> en la pestaña de Melismas.
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">Calcula tu registro vocal</h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Usa tu micrófono (100% local en el navegador) o elige las notas directo en el teclado.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={toggleMic}
+                className={`px-3 py-1.5 rounded-xl text-xs border flex items-center gap-1.5 transition cursor-pointer ${
+                  micActive
+                    ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                    : 'bg-black/40 border-white/[0.1] text-zinc-300 hover:text-white'
+                }`}
+              >
+                {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                <span>{micActive ? 'Apagar mic' : 'Encender mic'}</span>
+              </button>
+            </div>
+
+            {micError && (
+              <div className="rounded-lg bg-rose-500/10 border border-rose-400/35 px-3 py-2 text-xs text-rose-200">
+                {micError}
+              </div>
+            )}
+
+            {micSavedMsg && (
+              <div className="rounded-lg bg-emerald-500/15 border border-emerald-400/35 px-3 py-2 text-xs text-emerald-200 flex items-center gap-2">
+                <Check className="w-3.5 h-3.5 shrink-0" />
+                <span>{micSavedMsg}</span>
+              </div>
+            )}
+
+            {/* Afinador en vivo */}
+            <div className="glass-card rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-baseline gap-2.5">
+                  <span className="text-3xl font-mono font-semibold text-white">
+                    {micActive && micReading ? micReading.noteName : '—'}
+                  </span>
+                  <span className="text-xs font-mono text-zinc-400">
+                    {micActive && micReading
+                      ? `${micReading.freq.toFixed(1)} Hz · ${micReading.cents > 0 ? `+${micReading.cents}` : micReading.cents}¢`
+                      : micActive
+                        ? 'Canta una nota sostenida...'
+                        : 'Enciende el mic o pulsa detectar'}
+                  </span>
+                </div>
+                {micActive && micReading && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                      Math.abs(micReading.cents) <= 18
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                        : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                    }`}
+                  >
+                    {Math.abs(micReading.cents) <= 18
+                      ? 'Centrado'
+                      : micReading.cents > 0
+                        ? 'Alta'
+                        : 'Baja'}
+                  </span>
+                )}
+              </div>
+
+              <div className="relative h-2.5 rounded-full bg-black/60 border border-white/[0.08]">
+                <div className="absolute left-1/2 top-0 bottom-0 w-[2px] -translate-x-1/2 bg-emerald-400/70" />
+                {micActive && micReading && (
+                  <div
+                    className={`absolute top-1/2 w-3.5 h-3.5 rounded-full -translate-y-1/2 -translate-x-1/2 transition-all duration-75 ${
+                      Math.abs(micReading.cents) <= 18
+                        ? 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)]'
+                        : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.8)]'
+                    }`}
+                    style={{ left: `${tunerOffsetPct}%` }}
+                  />
+                )}
+              </div>
+
+              {rangeMicTarget && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex justify-between text-[11px] text-sky-200">
+                    <span>
+                      Sostén tu nota {rangeMicTarget === 'low' ? 'más grave cómoda' : 'más aguda cómoda'}...
+                    </span>
+                    <span className="font-mono">{Math.round(holdProgress * 100)}%</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-75"
+                      style={{ width: `${Math.round(holdProgress * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => setRangePickTarget(rangePickTarget === 'low' ? null : 'low')}
-                className={`rounded-xl p-4 border text-left transition cursor-pointer ${
-                  rangePickTarget === 'low'
-                    ? 'bg-violet-500/20 glow-border-active'
-                    : 'glass-card hover:border-white/[0.16]'
+              <div
+                className={`rounded-xl p-4 border space-y-2.5 ${
+                  rangeMicTarget === 'low' || rangePickTarget === 'low'
+                    ? 'bg-violet-500/15 glow-border-active'
+                    : 'glass-card'
                 }`}
               >
-                <div className="text-[11px] text-zinc-400">Nota más grave cómoda</div>
-                <div className="text-xl font-mono font-semibold text-white mt-1">{midiToNote(lowMidi)}</div>
-                <div className="text-[10px] text-violet-300 mt-1">
-                  {rangePickTarget === 'low' ? 'Toca una tecla abajo...' : 'Clic para elegir en teclado'}
+                <div>
+                  <div className="text-[11px] text-zinc-400">Nota más grave cómoda</div>
+                  <div className="text-xl font-mono font-semibold text-white mt-0.5">{midiToNote(lowMidi)}</div>
                 </div>
-              </button>
+                <div className="flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void toggleRangeMicDetect('low')}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 border transition cursor-pointer ${
+                      rangeMicTarget === 'low'
+                        ? 'bg-sky-500/25 border-sky-400/55 text-sky-100'
+                        : 'bg-sky-500/10 hover:bg-sky-500/20 border-sky-400/35 text-sky-200'
+                    }`}
+                  >
+                    <Mic className="w-3 h-3" />
+                    <span>{rangeMicTarget === 'low' ? 'Cancelar' : 'Detectar grave'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRangeMicTarget(null)
+                      rangeMicTargetRef.current = null
+                      setRangePickTarget(rangePickTarget === 'low' ? null : 'low')
+                    }}
+                    className="w-full px-2.5 py-1 rounded-lg text-[10px] text-zinc-400 hover:text-white bg-black/35 border border-white/[0.08] cursor-pointer"
+                  >
+                    {rangePickTarget === 'low' ? 'Toca una tecla abajo...' : 'Elegir en teclado'}
+                  </button>
+                </div>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => setRangePickTarget(rangePickTarget === 'high' ? null : 'high')}
-                className={`rounded-xl p-4 border text-left transition cursor-pointer ${
-                  rangePickTarget === 'high'
-                    ? 'bg-violet-500/20 glow-border-active'
-                    : 'glass-card hover:border-white/[0.16]'
+              <div
+                className={`rounded-xl p-4 border space-y-2.5 ${
+                  rangeMicTarget === 'high' || rangePickTarget === 'high'
+                    ? 'bg-violet-500/15 glow-border-active'
+                    : 'glass-card'
                 }`}
               >
-                <div className="text-[11px] text-zinc-400">Nota más aguda cómoda</div>
-                <div className="text-xl font-mono font-semibold text-white mt-1">{midiToNote(highMidi)}</div>
-                <div className="text-[10px] text-violet-300 mt-1">
-                  {rangePickTarget === 'high' ? 'Toca una tecla abajo...' : 'Clic para elegir en teclado'}
+                <div>
+                  <div className="text-[11px] text-zinc-400">Nota más aguda cómoda</div>
+                  <div className="text-xl font-mono font-semibold text-white mt-0.5">{midiToNote(highMidi)}</div>
                 </div>
-              </button>
+                <div className="flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void toggleRangeMicDetect('high')}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 border transition cursor-pointer ${
+                      rangeMicTarget === 'high'
+                        ? 'bg-sky-500/25 border-sky-400/55 text-sky-100'
+                        : 'bg-sky-500/10 hover:bg-sky-500/20 border-sky-400/35 text-sky-200'
+                    }`}
+                  >
+                    <Mic className="w-3 h-3" />
+                    <span>{rangeMicTarget === 'high' ? 'Cancelar' : 'Detectar aguda'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRangeMicTarget(null)
+                      rangeMicTargetRef.current = null
+                      setRangePickTarget(rangePickTarget === 'high' ? null : 'high')
+                    }}
+                    className="w-full px-2.5 py-1 rounded-lg text-[10px] text-zinc-400 hover:text-white bg-black/35 border border-white/[0.08] cursor-pointer"
+                  >
+                    {rangePickTarget === 'high' ? 'Toca una tecla abajo...' : 'Elegir en teclado'}
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-black/50 p-2">
@@ -1280,6 +1681,7 @@ export function VocalGym() {
                 {pianoLayout.whiteKeys.map((k) => {
                   const isEdge = k.midi === lowMidi || k.midi === highMidi
                   const isActive = activeMidi === k.midi
+                  const isSung = micActive && sungMidi === k.midi
                   const inRange = k.midi >= lowMidi && k.midi <= highMidi
                   const fill = isActive ? '#8B5CF6' : isEdge ? '#6EE7B7' : inRange ? '#F4F4F5' : '#9E9EA9'
                   return (
@@ -1294,7 +1696,17 @@ export function VocalGym() {
                         stroke="#18181B"
                         strokeWidth={1}
                       />
-                      {(k.midi % 12 === 0 || isEdge) && (
+                      {isSung && (
+                        <circle
+                          cx={k.x + pianoLayout.WHITE_W / 2}
+                          cy={pianoLayout.WHITE_H - 26}
+                          r={6.5}
+                          fill="#38BDF8"
+                          stroke="#082F49"
+                          strokeWidth={2}
+                        />
+                      )}
+                      {(k.midi % 12 === 0 || isEdge || isSung) && (
                         <text
                           x={k.x + pianoLayout.WHITE_W / 2}
                           y={pianoLayout.WHITE_H - 8}
@@ -1313,21 +1725,31 @@ export function VocalGym() {
                 {pianoLayout.blackKeys.map((k) => {
                   const isEdge = k.midi === lowMidi || k.midi === highMidi
                   const isActive = activeMidi === k.midi
+                  const isSung = micActive && sungMidi === k.midi
                   const fill = isActive ? '#A78BFA' : isEdge ? '#10B981' : '#18181B'
                   return (
-                    <rect
-                      key={k.midi}
-                      x={k.x}
-                      y={1}
-                      width={pianoLayout.BLACK_W}
-                      height={pianoLayout.BLACK_H}
-                      rx={3}
-                      fill={fill}
-                      stroke="#09090B"
-                      strokeWidth={1}
-                      onClick={() => auditionNote(k.midi)}
-                      className="cursor-pointer"
-                    />
+                    <g key={k.midi} onClick={() => auditionNote(k.midi)} className="cursor-pointer">
+                      <rect
+                        x={k.x}
+                        y={1}
+                        width={pianoLayout.BLACK_W}
+                        height={pianoLayout.BLACK_H}
+                        rx={3}
+                        fill={fill}
+                        stroke="#09090B"
+                        strokeWidth={1}
+                      />
+                      {isSung && (
+                        <circle
+                          cx={k.x + pianoLayout.BLACK_W / 2}
+                          cy={pianoLayout.BLACK_H - 14}
+                          r={5}
+                          fill="#38BDF8"
+                          stroke="#082F49"
+                          strokeWidth={1.5}
+                        />
+                      )}
+                    </g>
                   )
                 })}
               </svg>
