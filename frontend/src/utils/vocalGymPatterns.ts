@@ -1,7 +1,7 @@
 import { Mp3Encoder } from '@breezystack/lamejs'
 import { triggerDownload } from './audioExport'
 
-export type PatternCategory = 'all' | 'rnb' | 'pop_gospel' | 'tecnica'
+export type PatternCategory = 'all' | 'custom' | 'rnb' | 'pop_gospel' | 'tecnica'
 export type Subdivision = '8n' | '16n'
 export type PlayDirection = 'up_down' | 'up' | 'down'
 export type PlayMode = 'continuous' | 'listen_repeat'

@@ -20,6 +20,8 @@ import {
   VolumeX,
   SlidersHorizontal,
   Scissors,
+  Folder,
+  Pencil,
 } from 'lucide-react'
 import {
   VOCAL_PATTERNS,
@@ -42,7 +44,7 @@ import {
 } from '../utils/vocalGymPatterns'
 import { startMicPitchMonitor, type PitchReading } from '../utils/pitchDetector'
 import { MelismaExtractorPanel } from './MelismaExtractorPanel'
-import type { SavedCustomRiff } from '../utils/melismaExtractor'
+import { getRiffFolder, getRiffSignature, getSourceLabel, type SavedCustomRiff } from '../utils/melismaExtractor'
 
 interface SavedRange {
   low: number
@@ -80,6 +82,7 @@ const LISTEN_NOTE_GAIN = 0.24
 
 const CATEGORY_TABS: { id: PatternCategory; label: string }[] = [
   { id: 'all', label: 'Todos' },
+  { id: 'custom', label: 'Mis riffs' },
   { id: 'rnb', label: 'R&B & Soul' },
   { id: 'pop_gospel', label: 'Pop & Gospel' },
   { id: 'tecnica', label: 'Técnica' },
@@ -124,19 +127,21 @@ function loadCustomRiffs(): SavedCustomRiff[] {
     const raw = localStorage.getItem(CUSTOM_RIFFS_STORAGE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.slice(0, 20) : []
+    return Array.isArray(parsed) ? parsed.slice(0, 100) : []
   } catch {
     return []
   }
 }
 
 function riffToVocalPattern(riff: SavedCustomRiff): VocalPattern {
+  const originTag = riff.origin ? ` · ${getSourceLabel(riff.origin)}` : ''
+  const folderName = getRiffFolder(riff)
   return {
     id: riff.id,
     name: riff.name,
-    category: 'rnb',
+    category: 'custom',
     difficulty: 'Intermedio',
-    description: `Tu riff${riff.sourceName ? ` · ${riff.sourceName}` : ''} (${riff.clarityPct}% claridad)`,
+    description: `${folderName}${originTag} (${riff.clarityPct}% claridad)`,
     degrees: riff.degrees,
     offsets: riff.offsets,
   }
@@ -156,6 +161,7 @@ export function VocalGym() {
 
   const [subTab, setSubTab] = useState<'runs' | 'extract' | 'warmup' | 'breath'>('runs')
   const [category, setCategory] = useState<PatternCategory>('all')
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
   const [patternId, setPatternId] = useState<string>(initialUrl.patternId || 'pent_menor_rnb')
   const [lowMidi, setLowMidi] = useState<number>(initialUrl.lowMidi ?? savedRange?.low ?? 57)
   const [highMidi, setHighMidi] = useState<number>(initialUrl.highMidi ?? savedRange?.high ?? 76)
@@ -588,20 +594,112 @@ export function VocalGym() {
     [customRiffs]
   )
 
+  const customFolders = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const r of customRiffs) {
+      const name = getRiffFolder(r)
+      map.set(name, (map.get(name) || 0) + 1)
+    }
+    return Array.from(map.entries()).map(([name, count]) => ({ name, count }))
+  }, [customRiffs])
+
+  const handleSaveExtractedRiffs = useCallback(
+    (riffs: SavedCustomRiff[]): number => {
+      const existingSigs = new Set(customRiffs.map((r) => getRiffSignature(r)))
+      const uniqueNew: SavedCustomRiff[] = []
+      for (const r of riffs) {
+        const sig = getRiffSignature(r)
+        if (!existingSigs.has(sig)) {
+          existingSigs.add(sig)
+          uniqueNew.push(r)
+        }
+      }
+      if (!uniqueNew.length) return 0
+      const next = [...uniqueNew, ...customRiffs].slice(0, 100)
+      setCustomRiffs(next)
+      try {
+        localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // ignore
+      }
+      return uniqueNew.length
+    },
+    [customRiffs]
+  )
+
+  const handleRenameFolder = useCallback(
+    (oldName: string, newName: string) => {
+      const trimmed = newName.trim().slice(0, 60)
+      if (!trimmed || trimmed === oldName) return
+      const next = customRiffs.map((r) =>
+        getRiffFolder(r) === oldName ? { ...r, songTitle: trimmed } : r
+      )
+      setCustomRiffs(next)
+      try {
+        localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // ignore
+      }
+      if (selectedFolder === oldName) setSelectedFolder(trimmed)
+    },
+    [customRiffs, selectedFolder]
+  )
+
+  const handleDeleteFolder = useCallback(
+    (folderName: string) => {
+      if (!window.confirm(`¿Eliminar la carpeta "${folderName}" y todos sus riffs guardados?`)) return
+      const next = customRiffs.filter((r) => getRiffFolder(r) !== folderName)
+      setCustomRiffs(next)
+      try {
+        localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // ignore
+      }
+      if (selectedFolder === folderName) setSelectedFolder(null)
+      if (!next.some((r) => r.id === patternId) && !VOCAL_PATTERNS.some((p) => p.id === patternId)) {
+        setPatternId('pent_menor_rnb')
+      }
+    },
+    [customRiffs, selectedFolder, patternId]
+  )
+
+  const handleGoToCustomRiffs = useCallback(
+    (folder?: string) => {
+      setCategory('custom')
+      if (folder) {
+        setSelectedFolder(folder)
+        const firstInFolder = customRiffs.find((r) => getRiffFolder(r) === folder)
+        if (firstInFolder) setPatternId(firstInFolder.id)
+      } else {
+        setSelectedFolder(null)
+        if (customRiffs.length > 0 && !customRiffs.some((r) => r.id === patternId)) {
+          setPatternId(customRiffs[0].id)
+        }
+      }
+      stopSequence()
+      if (micActive) stopMic()
+      setSubTab('runs')
+    },
+    [customRiffs, patternId, stopSequence, micActive, stopMic]
+  )
+
   const handleUseExtractedRiff = useCallback(
     (riff: SavedCustomRiff, keepOriginalKey: boolean) => {
-      setCustomRiffs((prev) => {
-        const exists = prev.some((r) => r.id === riff.id)
-        const next = exists ? prev : [riff, ...prev].slice(0, 20)
+      const sig = getRiffSignature(riff)
+      const existing = customRiffs.find((r) => r.id === riff.id || getRiffSignature(r) === sig)
+      const targetId = existing ? existing.id : riff.id
+      if (!existing) {
+        const next = [riff, ...customRiffs].slice(0, 100)
+        setCustomRiffs(next)
         try {
           localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
         } catch {
           // ignore
         }
-        return next
-      })
-      setCategory('all')
-      setPatternId(riff.id)
+      }
+      setCategory('custom')
+      setSelectedFolder(getRiffFolder(riff))
+      setPatternId(targetId)
       setBpm(Math.max(50, Math.min(180, Math.round(riff.estimatedBpm / 2) * 2)))
       setSubdivision('8n')
       setMode('listen_repeat')
@@ -620,26 +718,36 @@ export function VocalGym() {
       if (micActive) stopMic()
       setSubTab('runs')
     },
-    [savedRange, stopSequence, micActive, stopMic]
+    [customRiffs, savedRange, stopSequence, micActive, stopMic]
   )
 
-  const handleDeleteCustomRiff = useCallback((riffId: string) => {
-    setCustomRiffs((prev) => {
-      const next = prev.filter((r) => r.id !== riffId)
+  const handleDeleteCustomRiff = useCallback(
+    (riffId: string) => {
+      const next = customRiffs.filter((r) => r.id !== riffId)
+      setCustomRiffs(next)
       try {
         localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
       } catch {
         // ignore
       }
-      return next
-    })
-    setPatternId((curr) => (curr === riffId ? 'pent_menor_rnb' : curr))
-  }, [])
+      if (selectedFolder && !next.some((r) => getRiffFolder(r) === selectedFolder)) {
+        setSelectedFolder(null)
+      }
+      setPatternId((curr) => (curr === riffId ? 'pent_menor_rnb' : curr))
+    },
+    [customRiffs, selectedFolder]
+  )
 
   const filteredPatterns = useMemo(() => {
     if (category === 'all') return allPatterns
+    if (category === 'custom' && selectedFolder) {
+      const idsInFolder = new Set(
+        customRiffs.filter((r) => getRiffFolder(r) === selectedFolder).map((r) => r.id)
+      )
+      return allPatterns.filter((p) => idsInFolder.has(p.id))
+    }
     return allPatterns.filter((p) => p.category === category)
-  }, [category, allPatterns])
+  }, [category, allPatterns, selectedFolder, customRiffs])
 
   const selectedPattern = useMemo(
     () => allPatterns.find((p) => p.id === patternId) || VOCAL_PATTERNS[0],
@@ -1157,21 +1265,100 @@ export function VocalGym() {
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           <aside className="xl:col-span-4 glass-panel rounded-2xl p-4 space-y-3">
             <div className="flex flex-wrap gap-1.5">
-              {CATEGORY_TABS.map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => setCategory(cat.id)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer ${
-                    category === cat.id
-                      ? 'bg-violet-500/25 text-white border border-violet-400/45'
-                      : 'bg-black/35 text-zinc-400 hover:text-white border border-white/[0.06]'
-                  }`}
-                >
-                  {cat.label}
-                </button>
-              ))}
+              {CATEGORY_TABS.map((cat) => {
+                const isActive = category === cat.id && (cat.id !== 'custom' || !selectedFolder)
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setCategory(cat.id)
+                      setSelectedFolder(null)
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer ${
+                      isActive
+                        ? 'bg-violet-500/25 text-white border border-violet-400/45'
+                        : 'bg-black/35 text-zinc-400 hover:text-white border border-white/[0.06]'
+                    }`}
+                  >
+                    {cat.id === 'custom' && customRiffs.length > 0
+                      ? `${cat.label} (${customRiffs.length})`
+                      : cat.label}
+                  </button>
+                )
+              })}
             </div>
+
+            {customFolders.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider text-zinc-500 flex items-center gap-1">
+                    <Folder className="w-3 h-3 text-violet-300" />
+                    Carpetas de canciones
+                  </span>
+                  {selectedFolder && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextName = window.prompt(
+                            'Nuevo título para esta carpeta:',
+                            selectedFolder
+                          )
+                          if (nextName && nextName.trim()) {
+                            handleRenameFolder(selectedFolder, nextName.trim())
+                          }
+                        }}
+                        title="Renombrar carpeta"
+                        className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/[0.07] cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteFolder(selectedFolder)}
+                        title="Eliminar carpeta completa"
+                        className="p-1 rounded text-zinc-400 hover:text-rose-300 hover:bg-white/[0.07] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {customFolders.map((folder) => {
+                    const active = category === 'custom' && selectedFolder === folder.name
+                    return (
+                      <button
+                        key={folder.name}
+                        type="button"
+                        onClick={() => {
+                          setCategory('custom')
+                          setSelectedFolder(folder.name)
+                          const first = customRiffs.find((r) => getRiffFolder(r) === folder.name)
+                          if (first) setPatternId(first.id)
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition cursor-pointer max-w-full ${
+                          active
+                            ? 'bg-emerald-500/20 text-emerald-100 border border-emerald-400/45'
+                            : 'bg-black/35 text-zinc-300 hover:text-white border border-white/[0.07]'
+                        }`}
+                      >
+                        <Folder
+                          className={`w-3 h-3 shrink-0 ${
+                            active ? 'text-emerald-300' : 'text-violet-300'
+                          }`}
+                        />
+                        <span className="truncate max-w-[160px]">{folder.name}</span>
+                        <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                          {folder.count}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
               {filteredPatterns.map((item) => {
@@ -1748,7 +1935,10 @@ export function VocalGym() {
         <MelismaExtractorPanel
           customRiffs={customRiffs}
           onUseRiff={handleUseExtractedRiff}
+          onSaveRiffs={handleSaveExtractedRiffs}
           onDeleteRiff={handleDeleteCustomRiff}
+          onRenameFolder={handleRenameFolder}
+          onGoToCustomRiffs={handleGoToCustomRiffs}
         />
       )}
 

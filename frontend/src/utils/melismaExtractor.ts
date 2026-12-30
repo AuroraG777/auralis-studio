@@ -1,8 +1,9 @@
 import { detectPitchFromBuffer } from './pitchDetector'
-import { midiToNote } from './vocalGymPatterns'
 
 export type StereoMode = 'mid_strict' | 'mix'
 export type BackingRisk = 'low' | 'medium' | 'high'
+export type MelismaSource = 'lead' | 'backing' | 'both'
+export type DualStemMode = 'smart' | 'lead_clean' | 'sum'
 
 export interface ExtractedMelisma {
   id: string
@@ -16,6 +17,7 @@ export interface ExtractedMelisma {
   sideRatioAvg: number
   backingRisk: BackingRisk
   estimatedBpm: number
+  source: MelismaSource
 }
 
 export interface SavedCustomRiff {
@@ -28,19 +30,24 @@ export interface SavedCustomRiff {
   clarityPct: number
   estimatedBpm: number
   sourceName?: string
+  songTitle?: string
+  origin?: MelismaSource
+  startSec?: number
+  endSec?: number
   createdAt: string
 }
 
-export interface ExtractOptions {
+export interface DualExtractOptions {
   startSec?: number
   endSec?: number
   stereoMode?: StereoMode
+  dualMode?: DualStemMode
   sideThreshold?: number
   minClarity?: number
   minNoteMs?: number
   minNotes?: number
   maxGapMs?: number
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number, label?: string) => void
 }
 
 export interface ExtractResult {
@@ -48,6 +55,7 @@ export interface ExtractResult {
   isStereo: boolean
   scannedSec: number
   wideFramesPct: number
+  usedDualStem: boolean
 }
 
 interface RawFrame {
@@ -56,6 +64,7 @@ interface RawFrame {
   clarity: number
   sideRatio: number
   flaggedWide: boolean
+  otherLoud: boolean
 }
 
 interface NoteCluster {
@@ -65,9 +74,46 @@ interface NoteCluster {
   midi: number
   avgClarity: number
   avgSideRatio: number
+  otherLoudRatio: number
+}
+
+interface TrackSignals {
+  mid: Float32Array
+  side: Float32Array | null
+  isStereo: boolean
 }
 
 const DEGREE_LABELS = ['1', '♭2', '2', '♭3', '3', '4', '♭5', '5', '♭6', '6', '♭7', '7'] as const
+const MAX_CANDIDATES = 40
+
+export function cleanSourceName(rawName: string): string {
+  return rawName.replace(/\.[^/.]+$/, '').trim().slice(0, 28) || 'stem'
+}
+
+export function suggestSongTitle(rawName: string): string {
+  const base = rawName
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[_-]+(lead|backing|vocals?|coros?|stems?|auralis[_-]?mix|final|master)\b.*$/i, '')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return base.slice(0, 60) || 'Mi canción'
+}
+
+export function getRiffFolder(riff: SavedCustomRiff): string {
+  return (riff.songTitle || riff.sourceName || 'Sin carpeta').trim()
+}
+
+export function getRiffSignature(input: {
+  notes: number[]
+  sourceName?: string
+  songTitle?: string
+  startSec?: number
+}): string {
+  const src = (input.songTitle || input.sourceName || '').trim().toLowerCase()
+  const start = typeof input.startSec === 'number' ? input.startSec.toFixed(1) : ''
+  return `${src}|${start}|${input.notes.join(',')}`
+}
 
 export function formatDegrees(offsets: number[]): string {
   return offsets
@@ -87,6 +133,12 @@ export function formatTimeMMSS(sec: number): string {
   const mm = Math.floor(s / 60)
   const rem = s - mm * 60
   return `${mm}:${rem.toFixed(1).padStart(4, '0')}`
+}
+
+export function getSourceLabel(source: MelismaSource): string {
+  if (source === 'backing') return 'Coros'
+  if (source === 'both') return 'Lead + Coros'
+  return 'Lead'
 }
 
 function median(values: number[]): number {
@@ -129,10 +181,60 @@ function computeRms(data: Float32Array, start: number, len: number): number {
   return Math.sqrt(sum / count)
 }
 
+function computePeak(data: Float32Array): number {
+  let peak = 0
+  for (let i = 0; i < data.length; i++) {
+    const a = Math.abs(data[i])
+    if (a > peak) peak = a
+  }
+  return peak
+}
+
+function extractAlignedMidSide(
+  buffer: AudioBuffer,
+  startSec: number,
+  outLen: number,
+  analysisSr: number
+): TrackSignals {
+  const sr = buffer.sampleRate
+  const isStereo = buffer.numberOfChannels >= 2
+  const chL = buffer.getChannelData(0)
+  const chR = isStereo ? buffer.getChannelData(1) : null
+  const mid = new Float32Array(outLen)
+  const side = isStereo ? new Float32Array(outLen) : null
+  const srcStep = sr / analysisSr
+  const boxLen = Math.max(1, Math.round(srcStep))
+
+  for (let i = 0; i < outLen; i++) {
+    const t = startSec + i / analysisSr
+    const base = Math.floor(t * sr)
+    if (base < 0 || base >= buffer.length) continue
+    const end = Math.min(buffer.length, base + boxLen)
+    const count = Math.max(1, end - base)
+    let sumM = 0
+    let sumS = 0
+    for (let s = base; s < end; s++) {
+      const l = chL[s]
+      if (chR) {
+        const r = chR[s]
+        sumM += 0.5 * (l + r)
+        sumS += 0.5 * (l - r)
+      } else {
+        sumM += l
+      }
+    }
+    mid[i] = sumM / count
+    if (side) side[i] = sumS / count
+  }
+
+  return { mid, side, isStereo }
+}
+
 function finalizeCandidate(
   clusters: NoteCluster[],
   index: number,
-  isStereo: boolean
+  isStereo: boolean,
+  source: MelismaSource
 ): ExtractedMelisma | null {
   if (clusters.length < 3) return null
   const notes = clusters.map((c) => c.midi)
@@ -142,29 +244,28 @@ function finalizeCandidate(
 
   const rootMidi = notes[0]
   const offsets = notes.map((n) => n - rootMidi)
-  const totalFramesWeight = clusters.reduce((acc, c) => acc + Math.max(1, c.durationMs), 0)
+  const totalWeight = clusters.reduce((acc, c) => acc + Math.max(1, c.durationMs), 0)
   const avgClarity =
-    clusters.reduce((acc, c) => acc + c.avgClarity * Math.max(1, c.durationMs), 0) /
-    totalFramesWeight
+    clusters.reduce((acc, c) => acc + c.avgClarity * Math.max(1, c.durationMs), 0) / totalWeight
   const sideRatioAvg =
-    clusters.reduce((acc, c) => acc + c.avgSideRatio * Math.max(1, c.durationMs), 0) /
-    totalFramesWeight
+    clusters.reduce((acc, c) => acc + c.avgSideRatio * Math.max(1, c.durationMs), 0) / totalWeight
+  const otherLoudAvg =
+    clusters.reduce((acc, c) => acc + c.otherLoudRatio * Math.max(1, c.durationMs), 0) / totalWeight
 
   let backingRisk: BackingRisk = 'high'
-  if (avgClarity >= 0.78 && (!isStereo || sideRatioAvg <= 0.42)) {
+  if (avgClarity >= 0.78 && (!isStereo || sideRatioAvg <= 0.42) && otherLoudAvg <= 0.3) {
     backingRisk = 'low'
-  } else if (avgClarity >= 0.65 && (!isStereo || sideRatioAvg <= 0.68)) {
+  } else if (avgClarity >= 0.65 && (!isStereo || sideRatioAvg <= 0.68) && otherLoudAvg <= 0.55) {
     backingRisk = 'medium'
   }
 
   const durationsSec = clusters.map((c) => Math.max(0.06, c.durationMs / 1000))
   const medNoteSec = median(durationsSec)
-  // Asumimos corcheas como referencia práctica para practicar con el metrónomo de Vocal Gym
   const rawBpm = 30 / Math.max(0.14, Math.min(0.65, medNoteSec))
   const estimatedBpm = Math.max(50, Math.min(180, Math.round(rawBpm / 2) * 2))
 
   return {
-    id: `mel_${index}_${Math.round(clusters[0].startSec * 100)}`,
+    id: `mel_${source}_${index}_${Math.round(clusters[0].startSec * 100)}`,
     startSec: clusters[0].startSec,
     endSec: clusters[clusters.length - 1].endSec,
     notes,
@@ -175,111 +276,78 @@ function finalizeCandidate(
     sideRatioAvg,
     backingRisk,
     estimatedBpm,
+    source,
   }
 }
 
-export function buildRiffFromMelisma(
-  melisma: ExtractedMelisma,
-  sourceName: string,
-  customName?: string
-): SavedCustomRiff {
-  const safeNotes = melisma.notes.map((n) => Math.max(36, Math.min(84, Math.round(n))))
-  const rootMidi = safeNotes[0]
-  const offsets = safeNotes.map((n) => n - rootMidi)
-  const cleanSource = sourceName.replace(/\.[^/.]+$/, '').slice(0, 28)
-  return {
-    id: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    name:
-      customName?.trim() ||
-      `Riff ${midiToNote(rootMidi)} (${formatTimeMMSS(melisma.startSec)})`,
-    rootMidi,
-    notes: safeNotes,
-    offsets,
-    degrees: formatDegrees(offsets),
-    clarityPct: Math.round(melisma.avgClarity * 100),
-    estimatedBpm: melisma.estimatedBpm,
-    sourceName: cleanSource,
-    createdAt: new Date().toISOString(),
-  }
-}
-
-export async function analyzeMelismasFromBuffer(
-  buffer: AudioBuffer,
-  options: ExtractOptions = {}
-): Promise<ExtractResult> {
-  const sr = buffer.sampleRate
-  const isStereo = buffer.numberOfChannels >= 2
-  const startSec = Math.max(0, Math.min(buffer.duration - 0.5, options.startSec ?? 0))
-  const endSec = Math.max(startSec + 0.5, Math.min(buffer.duration, options.endSec ?? buffer.duration))
-  const stereoMode: StereoMode = options.stereoMode ?? (isStereo ? 'mid_strict' : 'mix')
-  const sideThreshold = options.sideThreshold ?? 0.55
-  const minClarity = options.minClarity ?? 0.62
-  const minNoteMs = options.minNoteMs ?? 55
-  const minNotes = options.minNotes ?? 4
-  const maxGapMs = options.maxGapMs ?? 260
-
-  const startSample = Math.floor(startSec * sr)
-  const endSample = Math.min(buffer.length, Math.ceil(endSec * sr))
-  const sliceLen = endSample - startSample
-  if (sliceLen < sr * 0.4) {
-    return { melismas: [], isStereo, scannedSec: sliceLen / sr, wideFramesPct: 0 }
-  }
-
-  // Downsample solo para análisis YIN (~16 kHz); la reproducción usa el AudioBuffer original
-  const factor = Math.max(1, Math.min(Math.floor(sr / 12000), Math.round(sr / 16000)))
-  const analysisSr = sr / factor
-  const outLen = Math.floor(sliceLen / factor)
-
-  const chL = buffer.getChannelData(0)
-  const chR = isStereo ? buffer.getChannelData(1) : null
-
-  const midRaw = new Float32Array(outLen)
-  const sideRaw = chR ? new Float32Array(outLen) : null
-
-  for (let i = 0; i < outLen; i++) {
-    const base = startSample + i * factor
-    let sumM = 0
-    let sumS = 0
-    for (let k = 0; k < factor; k++) {
-      const l = chL[base + k]
-      if (chR) {
-        const r = chR[base + k]
-        sumM += 0.5 * (l + r)
-        sumS += 0.5 * (l - r)
-      } else {
-        sumM += l
-      }
-    }
-    midRaw[i] = sumM / factor
-    if (sideRaw) sideRaw[i] = sumS / factor
-  }
-
-  const midFiltered = applyVocalBandFilter(midRaw, analysisSr)
-  const sideFiltered = sideRaw ? applyVocalBandFilter(sideRaw, analysisSr) : null
-
-  let peakMid = 0
-  for (let i = 0; i < midFiltered.length; i++) {
-    const a = Math.abs(midFiltered[i])
-    if (a > peakMid) peakMid = a
-  }
-  const normScale = peakMid > 1e-4 ? 0.85 / peakMid : 1
-  for (let i = 0; i < midFiltered.length; i++) midFiltered[i] *= normScale
-  if (sideFiltered) {
-    for (let i = 0; i < sideFiltered.length; i++) sideFiltered[i] *= normScale
-  }
+async function scanFilteredSignals(params: {
+  midFiltered: Float32Array
+  sideFiltered: Float32Array | null
+  otherFiltered: Float32Array | null
+  maskByOther: boolean
+  isStereo: boolean
+  source: MelismaSource
+  startSec: number
+  analysisSr: number
+  stereoMode: StereoMode
+  sideThreshold: number
+  minClarity: number
+  minNoteMs: number
+  minNotes: number
+  maxGapMs: number
+  onSubProgress?: (frac: number) => void
+}): Promise<{ candidates: ExtractedMelisma[]; activeFrames: number; wideFrames: number }> {
+  const {
+    midFiltered,
+    sideFiltered,
+    otherFiltered,
+    maskByOther,
+    isStereo,
+    source,
+    startSec,
+    analysisSr,
+    stereoMode,
+    sideThreshold,
+    minClarity,
+    minNoteMs,
+    minNotes,
+    maxGapMs,
+    onSubProgress,
+  } = params
 
   const frameLen = analysisSr > 24000 ? 2048 : 1024
   const hopSamples = Math.max(1, Math.round(analysisSr * 0.02))
   const totalFrames = Math.max(0, Math.floor((midFiltered.length - frameLen) / hopSamples))
   if (totalFrames < 10) {
-    return { melismas: [], isStereo, scannedSec: sliceLen / sr, wideFramesPct: 0 }
+    return { candidates: [], activeFrames: 0, wideFrames: 0 }
   }
 
-  // Umbral adaptativo de silencio para no perder runs suaves
+  // Normalizar manteniendo la proporción real respecto de Side y de la pista secundaria
+  const peakMid = computePeak(midFiltered)
+  if (peakMid < 0.008) {
+    return { candidates: [], activeFrames: 0, wideFrames: 0 }
+  }
+  const normScale = 0.85 / peakMid
+
+  const midNorm = new Float32Array(midFiltered.length)
+  for (let i = 0; i < midFiltered.length; i++) midNorm[i] = midFiltered[i] * normScale
+
+  let sideNorm: Float32Array | null = null
+  if (sideFiltered) {
+    sideNorm = new Float32Array(sideFiltered.length)
+    for (let i = 0; i < sideFiltered.length; i++) sideNorm[i] = sideFiltered[i] * normScale
+  }
+
+  let otherNorm: Float32Array | null = null
+  if (otherFiltered) {
+    otherNorm = new Float32Array(otherFiltered.length)
+    for (let i = 0; i < otherFiltered.length; i++) otherNorm[i] = otherFiltered[i] * normScale
+  }
+
   const rmsSamples: number[] = []
   const sampleStep = Math.max(1, Math.floor(totalFrames / 250))
   for (let f = 0; f < totalFrames; f += sampleStep) {
-    rmsSamples.push(computeRms(midFiltered, f * hopSamples, frameLen))
+    rmsSamples.push(computeRms(midNorm, f * hopSamples, frameLen))
   }
   rmsSamples.sort((a, b) => a - b)
   const p90 = rmsSamples[Math.floor(rmsSamples.length * 0.9)] ?? 0.1
@@ -292,22 +360,39 @@ export async function analyzeMelismasFromBuffer(
   for (let f = 0; f < totalFrames; f++) {
     const offset = f * hopSamples
     const timeSec = startSec + offset / analysisSr
-    const midRms = computeRms(midFiltered, offset, frameLen)
+    const midRms = computeRms(midNorm, offset, frameLen)
 
     if (midRms < noiseGate) {
-      frames.push({ timeSec, midi: null, clarity: 0, sideRatio: 0, flaggedWide: false })
+      frames.push({
+        timeSec,
+        midi: null,
+        clarity: 0,
+        sideRatio: 0,
+        flaggedWide: false,
+        otherLoud: false,
+      })
     } else {
       activeFrames += 1
-      const sideRms = sideFiltered ? computeRms(sideFiltered, offset, frameLen) : 0
+      const sideRms = sideNorm ? computeRms(sideNorm, offset, frameLen) : 0
       const sideRatio = sideRms / Math.max(midRms, 1e-5)
       const isWide = isStereo && sideRatio > sideThreshold
       if (isWide) wideFrames += 1
 
-      if (stereoMode === 'mid_strict' && isWide) {
-        frames.push({ timeSec, midi: null, clarity: 0, sideRatio, flaggedWide: true })
+      const otherRms = otherNorm ? computeRms(otherNorm, offset, frameLen) : 0
+      const otherLoud = otherNorm !== null && otherRms > midRms * 0.72 && otherRms > noiseGate * 1.1
+
+      if ((stereoMode === 'mid_strict' && isWide) || (maskByOther && otherLoud)) {
+        frames.push({
+          timeSec,
+          midi: null,
+          clarity: 0,
+          sideRatio,
+          flaggedWide: isWide,
+          otherLoud,
+        })
       } else {
         const reading = detectPitchFromBuffer(
-          midFiltered.subarray(offset, offset + frameLen),
+          midNorm.subarray(offset, offset + frameLen),
           analysisSr
         )
         if (
@@ -322,20 +407,27 @@ export async function analyzeMelismasFromBuffer(
             clarity: reading.clarity,
             sideRatio,
             flaggedWide: isWide,
+            otherLoud,
           })
         } else {
-          frames.push({ timeSec, midi: null, clarity: reading?.clarity ?? 0, sideRatio, flaggedWide: isWide })
+          frames.push({
+            timeSec,
+            midi: null,
+            clarity: reading?.clarity ?? 0,
+            sideRatio,
+            flaggedWide: isWide,
+            otherLoud,
+          })
         }
       }
     }
 
-    if (f % 300 === 0) {
-      options.onProgress?.(Math.min(92, Math.round((f / totalFrames) * 90)))
+    if (f % 250 === 0) {
+      onSubProgress?.(f / totalFrames)
       await new Promise((resolve) => setTimeout(resolve, 0))
     }
   }
 
-  // Suavizado mediana de 3 frames (~60 ms) para quitar picos aislados sin borrar runs rápidos
   const smoothedMidi: (number | null)[] = frames.map((fr, idx) => {
     if (fr.midi === null) return null
     const win: number[] = [fr.midi]
@@ -346,7 +438,6 @@ export async function analyzeMelismasFromBuffer(
     return median(win)
   })
 
-  // Agrupar frames consecutivos en notas (absorbiendo vibrato ±0.65 st)
   const rawClusters: NoteCluster[] = []
   let cur: {
     startSec: number
@@ -354,6 +445,7 @@ export async function analyzeMelismasFromBuffer(
     midis: number[]
     clarities: number[]
     sideRatios: number[]
+    otherLoudCount: number
     center: number
   } | null = null
 
@@ -361,15 +453,15 @@ export async function analyzeMelismasFromBuffer(
     if (!cur) return
     const durMs = (cur.endSec - cur.startSec) * 1000
     if (durMs >= minNoteMs) {
-      const avgClarity = cur.clarities.reduce((a, b) => a + b, 0) / cur.clarities.length
-      const avgSideRatio = cur.sideRatios.reduce((a, b) => a + b, 0) / cur.sideRatios.length
+      const len = cur.clarities.length
       rawClusters.push({
         startSec: cur.startSec,
         endSec: cur.endSec,
         durationMs: durMs,
         midi: Math.round(median(cur.midis)),
-        avgClarity,
-        avgSideRatio,
+        avgClarity: cur.clarities.reduce((a, b) => a + b, 0) / len,
+        avgSideRatio: cur.sideRatios.reduce((a, b) => a + b, 0) / len,
+        otherLoudRatio: cur.otherLoudCount / len,
       })
     }
     cur = null
@@ -390,6 +482,7 @@ export async function analyzeMelismasFromBuffer(
         midis: [m],
         clarities: [fr.clarity],
         sideRatios: [fr.sideRatio],
+        otherLoudCount: fr.otherLoud ? 1 : 0,
         center: m,
       }
       continue
@@ -400,6 +493,7 @@ export async function analyzeMelismasFromBuffer(
       cur.midis.push(m)
       cur.clarities.push(fr.clarity)
       cur.sideRatios.push(fr.sideRatio)
+      cur.otherLoudCount += fr.otherLoud ? 1 : 0
       cur.center = median(cur.midis)
     } else {
       flushCluster()
@@ -409,13 +503,13 @@ export async function analyzeMelismasFromBuffer(
         midis: [m],
         clarities: [fr.clarity],
         sideRatios: [fr.sideRatio],
+        otherLoudCount: fr.otherLoud ? 1 : 0,
         center: m,
       }
     }
   }
   flushCluster()
 
-  // Unir notas contiguas iguales separadas por un vibrato o corte mínimo (<85 ms)
   const mergedClusters: NoteCluster[] = []
   for (const cl of rawClusters) {
     const prev = mergedClusters[mergedClusters.length - 1]
@@ -426,12 +520,13 @@ export async function analyzeMelismasFromBuffer(
       prev.durationMs = (prev.endSec - prev.startSec) * 1000
       prev.avgClarity = (prev.avgClarity * wPrev + cl.avgClarity * wCur) / (wPrev + wCur)
       prev.avgSideRatio = (prev.avgSideRatio * wPrev + cl.avgSideRatio * wCur) / (wPrev + wCur)
+      prev.otherLoudRatio =
+        (prev.otherLoudRatio * wPrev + cl.otherLoudRatio * wCur) / (wPrev + wCur)
     } else {
       mergedClusters.push({ ...cl })
     }
   }
 
-  // Agrupar notas en frases y separar alrededor de notas largas sostenidas (>=520 ms)
   const phrases: NoteCluster[][] = []
   let activePhrase: NoteCluster[] = []
 
@@ -456,24 +551,336 @@ export async function analyzeMelismasFromBuffer(
 
   const candidates: ExtractedMelisma[] = []
   phrases.forEach((phrase, idx) => {
-    const cand = finalizeCandidate(phrase, idx + 1, isStereo)
+    const cand = finalizeCandidate(phrase, idx + 1, isStereo, source)
     if (cand) candidates.push(cand)
   })
 
-  // Priorizar los más limpios (bajo riesgo de coros) y luego más ricos en notas
+  onSubProgress?.(1)
+  return { candidates, activeFrames, wideFrames }
+}
+
+function overlapFraction(a: ExtractedMelisma, b: ExtractedMelisma): number {
+  const inter = Math.max(0, Math.min(a.endSec, b.endSec) - Math.max(a.startSec, b.startSec))
+  if (inter <= 0) return 0
+  const minDur = Math.max(0.05, Math.min(a.endSec - a.startSec, b.endSec - b.startSec))
+  return inter / minDur
+}
+
+function mergeDualCandidates(
+  leadCands: ExtractedMelisma[],
+  backingCands: ExtractedMelisma[],
+  sumCands: ExtractedMelisma[]
+): ExtractedMelisma[] {
+  const chosen: ExtractedMelisma[] = [...leadCands]
+
+  // Si la suma captura un melisma dividido entre ambos stems (+2 notas), reemplaza al parcial
+  for (const s of sumCands) {
+    let bestIdx = -1
+    let bestOv = 0
+    for (let i = 0; i < chosen.length; i++) {
+      const ov = overlapFraction(chosen[i], s)
+      if (ov > bestOv) {
+        bestOv = ov
+        bestIdx = i
+      }
+    }
+    if (bestIdx === -1 || bestOv < 0.4) {
+      chosen.push(s)
+    } else {
+      const existing = chosen[bestIdx]
+      if (s.notes.length >= existing.notes.length + 2 && s.avgClarity >= 0.56) {
+        chosen[bestIdx] = s
+      }
+    }
+  }
+
+  // Si en Coros aparece un melisma que no estaba en Lead (o está más limpio), incluirlo
+  for (const b of backingCands) {
+    let bestIdx = -1
+    let bestOv = 0
+    for (let i = 0; i < chosen.length; i++) {
+      const ov = overlapFraction(chosen[i], b)
+      if (ov > bestOv) {
+        bestOv = ov
+        bestIdx = i
+      }
+    }
+    if (bestIdx === -1 || bestOv < 0.4) {
+      chosen.push(b)
+    } else {
+      const existing = chosen[bestIdx]
+      if (
+        existing.source === 'lead' &&
+        b.avgClarity >= existing.avgClarity + 0.12 &&
+        b.notes.length >= existing.notes.length
+      ) {
+        chosen[bestIdx] = b
+      }
+    }
+  }
+
+  return chosen
+}
+
+export function buildRiffFromMelisma(
+  melisma: ExtractedMelisma,
+  sourceName: string,
+  customName?: string,
+  songTitle?: string
+): SavedCustomRiff {
+  const safeNotes = melisma.notes.map((n) => Math.max(36, Math.min(84, Math.round(n))))
+  const rootMidi = safeNotes[0]
+  const offsets = safeNotes.map((n) => n - rootMidi)
+  const cleanSrc = cleanSourceName(sourceName)
+  const folder = (songTitle || '').trim() || cleanSrc
+  const originLabel = getSourceLabel(melisma.source)
+  return {
+    id: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name:
+      customName?.trim() ||
+      `${folder} · ${formatTimeMMSS(melisma.startSec)} (${originLabel})`,
+    rootMidi,
+    notes: safeNotes,
+    offsets,
+    degrees: formatDegrees(offsets),
+    clarityPct: Math.round(melisma.avgClarity * 100),
+    estimatedBpm: melisma.estimatedBpm,
+    sourceName: cleanSrc,
+    songTitle: folder,
+    origin: melisma.source,
+    startSec: Number(melisma.startSec.toFixed(1)),
+    endSec: Number(melisma.endSec.toFixed(1)),
+    createdAt: new Date().toISOString(),
+  }
+}
+
+export async function analyzeDualStems(
+  leadBuffer: AudioBuffer,
+  backingBuffer: AudioBuffer | null,
+  options: DualExtractOptions = {}
+): Promise<ExtractResult> {
+  const sr = leadBuffer.sampleRate
+  const maxDuration = backingBuffer
+    ? Math.max(leadBuffer.duration, backingBuffer.duration)
+    : leadBuffer.duration
+  const startSec = Math.max(0, Math.min(maxDuration - 0.5, options.startSec ?? 0))
+  const endSec = Math.max(startSec + 0.5, Math.min(maxDuration, options.endSec ?? maxDuration))
+  const scannedSec = endSec - startSec
+
+  const factor = Math.max(1, Math.min(Math.floor(sr / 12000), Math.round(sr / 16000)))
+  const analysisSr = sr / factor
+  const outLen = Math.floor(scannedSec * analysisSr)
+  if (outLen < analysisSr * 0.4) {
+    return {
+      melismas: [],
+      isStereo: leadBuffer.numberOfChannels >= 2,
+      scannedSec,
+      wideFramesPct: 0,
+      usedDualStem: Boolean(backingBuffer),
+    }
+  }
+
+  const minClarity = options.minClarity ?? 0.62
+  const minNoteMs = options.minNoteMs ?? 55
+  const minNotes = options.minNotes ?? 4
+  const maxGapMs = options.maxGapMs ?? 260
+  const sideThreshold = options.sideThreshold ?? 0.55
+  const dualMode: DualStemMode = options.dualMode ?? 'smart'
+
+  const leadSig = extractAlignedMidSide(leadBuffer, startSec, outLen, analysisSr)
+  const leadMidF = applyVocalBandFilter(leadSig.mid, analysisSr)
+  const leadSideF = leadSig.side ? applyVocalBandFilter(leadSig.side, analysisSr) : null
+  const leadPeak = computePeak(leadMidF)
+
+  const backSig = backingBuffer
+    ? extractAlignedMidSide(backingBuffer, startSec, outLen, analysisSr)
+    : null
+  const backMidF = backSig ? applyVocalBandFilter(backSig.mid, analysisSr) : null
+  const backSideF = backSig?.side ? applyVocalBandFilter(backSig.side, analysisSr) : null
+  const backPeak = backMidF ? computePeak(backMidF) : 0
+
+  const isStereo = leadSig.isStereo || Boolean(backSig?.isStereo)
+  const stereoMode: StereoMode = options.stereoMode ?? (isStereo ? 'mid_strict' : 'mix')
+
+  let allCandidates: ExtractedMelisma[] = []
+  let activeFramesTotal = 0
+  let wideFramesTotal = 0
+
+  if (!backMidF || !backSig) {
+    const res = await scanFilteredSignals({
+      midFiltered: leadMidF,
+      sideFiltered: leadSideF,
+      otherFiltered: null,
+      maskByOther: false,
+      isStereo: leadSig.isStereo,
+      source: 'lead',
+      startSec,
+      analysisSr,
+      stereoMode,
+      sideThreshold,
+      minClarity,
+      minNoteMs,
+      minNotes,
+      maxGapMs,
+      onSubProgress: (frac) => options.onProgress?.(Math.round(frac * 95), 'Analizando voz...'),
+    })
+    allCandidates = res.candidates
+    activeFramesTotal = res.activeFrames
+    wideFramesTotal = res.wideFrames
+  } else if (dualMode === 'lead_clean') {
+    const res = await scanFilteredSignals({
+      midFiltered: leadMidF,
+      sideFiltered: leadSideF,
+      otherFiltered: backMidF,
+      maskByOther: true,
+      isStereo: leadSig.isStereo,
+      source: 'lead',
+      startSec,
+      analysisSr,
+      stereoMode,
+      sideThreshold,
+      minClarity,
+      minNoteMs,
+      minNotes,
+      maxGapMs,
+      onSubProgress: (frac) =>
+        options.onProgress?.(Math.round(frac * 95), 'Analizando Lead sin coros...'),
+    })
+    allCandidates = res.candidates
+    activeFramesTotal = res.activeFrames
+    wideFramesTotal = res.wideFrames
+  } else if (dualMode === 'sum') {
+    const sumMid = new Float32Array(outLen)
+    for (let i = 0; i < outLen; i++) sumMid[i] = leadMidF[i] + backMidF[i]
+    let sumSide: Float32Array | null = null
+    if (leadSideF || backSideF) {
+      sumSide = new Float32Array(outLen)
+      for (let i = 0; i < outLen; i++) {
+        sumSide[i] = (leadSideF ? leadSideF[i] : 0) + (backSideF ? backSideF[i] : 0)
+      }
+    }
+    const res = await scanFilteredSignals({
+      midFiltered: sumMid,
+      sideFiltered: sumSide,
+      otherFiltered: null,
+      maskByOther: false,
+      isStereo,
+      source: 'both',
+      startSec,
+      analysisSr,
+      stereoMode,
+      sideThreshold,
+      minClarity,
+      minNoteMs,
+      minNotes,
+      maxGapMs,
+      onSubProgress: (frac) =>
+        options.onProgress?.(Math.round(frac * 95), 'Analizando Lead + Coros...'),
+    })
+    allCandidates = res.candidates
+    activeFramesTotal = res.activeFrames
+    wideFramesTotal = res.wideFrames
+  } else {
+    // Modo inteligente: escanea Lead, Coros y Suma, luego conserva la versión más completa y limpia
+    const leadRes = await scanFilteredSignals({
+      midFiltered: leadMidF,
+      sideFiltered: leadSideF,
+      otherFiltered: backMidF,
+      maskByOther: false,
+      isStereo: leadSig.isStereo,
+      source: 'lead',
+      startSec,
+      analysisSr,
+      stereoMode,
+      sideThreshold,
+      minClarity,
+      minNoteMs,
+      minNotes,
+      maxGapMs,
+      onSubProgress: (frac) => options.onProgress?.(Math.round(frac * 32), 'Analizando Lead...'),
+    })
+    activeFramesTotal += leadRes.activeFrames
+    wideFramesTotal += leadRes.wideFrames
+
+    let backCandidates: ExtractedMelisma[] = []
+    let sumCandidates: ExtractedMelisma[] = []
+    const backHasSignal = backPeak >= Math.max(0.008, leadPeak * 0.06)
+
+    if (backHasSignal) {
+      const backRes = await scanFilteredSignals({
+        midFiltered: backMidF,
+        sideFiltered: backSideF,
+        otherFiltered: leadMidF,
+        maskByOther: false,
+        isStereo: backSig.isStereo,
+        source: 'backing',
+        startSec,
+        analysisSr,
+        stereoMode,
+        sideThreshold,
+        minClarity,
+        minNoteMs,
+        minNotes,
+        maxGapMs,
+        onSubProgress: (frac) =>
+          options.onProgress?.(33 + Math.round(frac * 32), 'Analizando Coros...'),
+      })
+      backCandidates = backRes.candidates
+      activeFramesTotal += backRes.activeFrames
+      wideFramesTotal += backRes.wideFrames
+
+      const sumMid = new Float32Array(outLen)
+      for (let i = 0; i < outLen; i++) sumMid[i] = leadMidF[i] + backMidF[i]
+      let sumSide: Float32Array | null = null
+      if (leadSideF || backSideF) {
+        sumSide = new Float32Array(outLen)
+        for (let i = 0; i < outLen; i++) {
+          sumSide[i] = (leadSideF ? leadSideF[i] : 0) + (backSideF ? backSideF[i] : 0)
+        }
+      }
+      const sumRes = await scanFilteredSignals({
+        midFiltered: sumMid,
+        sideFiltered: sumSide,
+        otherFiltered: null,
+        maskByOther: false,
+        isStereo,
+        source: 'both',
+        startSec,
+        analysisSr,
+        stereoMode,
+        sideThreshold,
+        minClarity,
+        minNoteMs,
+        minNotes,
+        maxGapMs,
+        onSubProgress: (frac) =>
+          options.onProgress?.(66 + Math.round(frac * 30), 'Uniendo riffs divididos...'),
+      })
+      sumCandidates = sumRes.candidates
+    }
+
+    allCandidates = mergeDualCandidates(leadRes.candidates, backCandidates, sumCandidates)
+  }
+
+  // Conservar los 40 mejores y devolverlos ordenados cronológicamente
   const riskWeight: Record<BackingRisk, number> = { low: 2, medium: 1, high: 0 }
-  candidates.sort((a, b) => {
-    const scoreA = riskWeight[a.backingRisk] * 2 + a.avgClarity + Math.min(a.notes.length, 10) * 0.08
-    const scoreB = riskWeight[b.backingRisk] * 2 + b.avgClarity + Math.min(b.notes.length, 10) * 0.08
+  allCandidates.sort((a, b) => {
+    const scoreA =
+      riskWeight[a.backingRisk] * 2 + a.avgClarity + Math.min(a.notes.length, 10) * 0.08
+    const scoreB =
+      riskWeight[b.backingRisk] * 2 + b.avgClarity + Math.min(b.notes.length, 10) * 0.08
     return scoreB - scoreA
   })
+  const topCandidates = allCandidates.slice(0, MAX_CANDIDATES)
+  topCandidates.sort((a, b) => a.startSec - b.startSec)
 
-  options.onProgress?.(100)
+  options.onProgress?.(100, 'Listo')
 
   return {
-    melismas: candidates.slice(0, 16),
+    melismas: topCandidates,
     isStereo,
-    scannedSec: sliceLen / sr,
-    wideFramesPct: activeFrames > 0 ? Math.round((wideFrames / activeFrames) * 100) : 0,
+    scannedSec,
+    wideFramesPct: activeFramesTotal > 0 ? Math.round((wideFramesTotal / activeFramesTotal) * 100) : 0,
+    usedDualStem: Boolean(backingBuffer),
   }
 }
