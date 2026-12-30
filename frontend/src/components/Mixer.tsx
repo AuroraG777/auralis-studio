@@ -1171,8 +1171,8 @@ export function Mixer({ job }: { job: AudioJob }) {
       if (Math.abs(liveSemitonesRef.current) > 1e-4) {
         void syncPitchEngine(liveSemitonesRef.current)
       }
-    } catch {
-      // Fallback silencioso a audio nativo
+    } catch (err) {
+      console.warn("[Auralis] Error iniciando grafo Web Audio / Signalsmith:", err)
     }
   }
   
@@ -1733,7 +1733,7 @@ export function Mixer({ job }: { job: AudioJob }) {
                       ? "Cargando motor Signalsmith WASM..."
                       : pitchEngineStatus === "fallback"
                         ? "Modo respaldo (Tone.PitchShift)"
-                        : "Cambio de tono activo"}{" "}
+                        : "Cambio de tono listo (dale Play para activar WASM)"}{" "}
                   ({liveSemitones > 0 ? `+${liveSemitones}` : liveSemitones} st{newKey ? ` · ${newKey}` : ""}):
                 </strong>{" "}
                 voces con preservación de formantes; batería, piezas DrumSep y click_track se mantienen en su afinación original con compensación de latencia. Para cambios extremos (≥5 st), también puedes renderizar con Rubber Band en el servidor.

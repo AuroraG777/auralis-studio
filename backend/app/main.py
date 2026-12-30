@@ -325,6 +325,90 @@ def delete_audio_job(job_id: str, authorization: Optional[str] = Header(default=
     return {"deleted": True, "job_id": job_id}
 
 
+@app.post("/api/audio/jobs/{job_id}/release-original")
+def release_job_original(job_id: str, authorization: Optional[str] = Header(default=None)):
+    from datetime import datetime, timezone
+
+    user = get_authenticated_user(authorization)
+    res = supabase.table("audio_jobs").select("*").eq("id", job_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Trabajo no encontrado")
+
+    job = res.data[0]
+    if job.get("user_id") != user["id"] and not _is_admin_user(user):
+        raise HTTPException(status_code=403, detail="No autorizado para modificar este proyecto.")
+
+    if job.get("status") != "completed":
+        raise HTTPException(
+            status_code=400,
+            detail="Solo puedes liberar el audio original cuando el proyecto ya terminó de procesarse.",
+        )
+
+    out_files = job.get("output_files") or job.get("output_paths") or {}
+    params = dict(job.get("parameters") or {})
+    if not out_files and not params.get("storage_cleaned"):
+        raise HTTPException(
+            status_code=400,
+            detail="Este proyecto no tiene stems guardados; no se eliminó el audio original.",
+        )
+
+    protected_paths = {v for v in out_files.values() if isinstance(v, str) and v}
+    skip_markers = {"cleaned", "released", "youtube_pending", ""}
+    candidates: List[str] = []
+
+    orig = job.get("original_path")
+    if isinstance(orig, str) and orig.strip() not in skip_markers and "/" in orig:
+        candidates.append(orig.strip())
+
+    ref_path = params.get("reference_path")
+    if isinstance(ref_path, str) and ref_path.strip() not in skip_markers and "/" in ref_path:
+        candidates.append(ref_path.strip())
+
+    extra_paths = params.get("extra_paths")
+    if isinstance(extra_paths, list):
+        for ep in extra_paths:
+            if isinstance(ep, str) and ep.strip() not in skip_markers and "/" in ep:
+                candidates.append(ep.strip())
+
+    paths_to_remove = list(dict.fromkeys([p for p in candidates if p not in protected_paths]))
+
+    if not paths_to_remove:
+        if not params.get("original_released"):
+            params["original_released"] = True
+            params["original_released_at"] = datetime.now(timezone.utc).isoformat()
+            supabase.table("audio_jobs").update({
+                "original_path": "cleaned",
+                "parameters": params,
+            }).eq("id", job_id).execute()
+        return {"released": True, "already_released": True, "removed_count": 0, "job_id": job_id}
+
+    removed_count = 0
+    try:
+        for i in range(0, len(paths_to_remove), 50):
+            chunk = paths_to_remove[i:i + 50]
+            supabase.storage.from_("audio-files").remove(chunk)
+            removed_count += len(chunk)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"No se pudo borrar el audio original de Storage: {e}")
+
+    params["original_released"] = True
+    params["original_released_at"] = datetime.now(timezone.utc).isoformat()
+    params.pop("reference_path", None)
+    params.pop("extra_paths", None)
+
+    supabase.table("audio_jobs").update({
+        "original_path": "cleaned",
+        "parameters": params,
+    }).eq("id", job_id).execute()
+
+    return {
+        "released": True,
+        "already_released": False,
+        "removed_count": removed_count,
+        "job_id": job_id,
+    }
+
+
 # ==============================
 # Endpoints de Administración
 # ==============================

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { supabase } from './lib/supabase'
 import { deleteJobStemsFromCache } from './utils/stemCache'
 import { Auth } from './components/Auth'
@@ -7,7 +7,7 @@ import { UploadPanel } from './components/UploadPanel'
 import { Mixer } from './components/Mixer'
 import { JobHistory } from './components/JobHistory'
 import { NotesPanel } from './components/NotesPanel'
-import { LogOut, Crown, Mic2, Layers, Video, Radio, Coins, ShieldCheck, Dumbbell } from 'lucide-react'
+import { LogOut, Crown, Mic2, Layers, Video, Radio, Coins, ShieldCheck, Dumbbell, RefreshCw } from 'lucide-react'
 import type { Session } from '@supabase/supabase-js'
 import type { AudioJob, AudioModule, UserProfile } from './types/audio'
 
@@ -33,6 +33,10 @@ const TOP_MODULES: { id: AudioModule; label: string; icon: typeof Mic2 }[] = [
 export default function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [profile, setProfile] = useState<UserProfile | null>(null)
+  const [profileLoading, setProfileLoading] = useState(true)
+  const [profileError, setProfileError] = useState(false)
+  const [releasingJobId, setReleasingJobId] = useState<string | null>(null)
+  const profileReqRef = useRef(0)
   const [jobs, setJobs] = useState<AudioJob[]>([])
   const [activeJob, setActiveJob] = useState<AudioJob | null>(null)
   const [activeModule, setActiveModule] = useState<AudioModule>('studio_stems')
@@ -46,7 +50,17 @@ export default function App() {
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => setSession(data.session))
-    const { data: listener } = supabase.auth.onAuthStateChange((_e, s) => setSession(s))
+    const { data: listener } = supabase.auth.onAuthStateChange((_e, s) => {
+      setSession(s)
+      if (!s) {
+        profileReqRef.current += 1
+        setProfile(null)
+        setProfileError(false)
+        setProfileLoading(false)
+        setJobs([])
+        setActiveJob(null)
+      }
+    })
     return () => listener.subscription.unsubscribe()
   }, [])
 
@@ -60,14 +74,46 @@ export default function App() {
   }, [])
 
   const loadProfile = useCallback(async (userId: string) => {
-    try {
-      const headers = await getAuthHeaders()
-      const res = await fetch(`${API_URL}/api/users/${userId}/profile`, { headers })
-      if (res.ok) {
-        const data = await res.json()
-        setProfile(data)
+    const reqId = ++profileReqRef.current
+    setProfileLoading(true)
+    setProfileError(false)
+    const delays = [0, 2500, 5000, 8000, 12000]
+    let refreshedOnce = false
+
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (delays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]))
       }
-    } catch { /* silencioso */ }
+      if (profileReqRef.current !== reqId) return
+      try {
+        const headers = await getAuthHeaders()
+        const res = await fetch(`${API_URL}/api/users/${userId}/profile`, { headers })
+        if (profileReqRef.current !== reqId) return
+        if (res.ok) {
+          const data = await res.json()
+          if (profileReqRef.current !== reqId) return
+          setProfile(data)
+          setProfileError(false)
+          setProfileLoading(false)
+          return
+        }
+        if (res.status === 401 && !refreshedOnce) {
+          refreshedOnce = true
+          await supabase.auth.refreshSession().catch(() => {})
+          continue
+        }
+        if (res.status >= 400 && res.status < 500) {
+          break
+        }
+      } catch {
+        // Reintenta en errores de red o mientras Render despierta
+      }
+    }
+
+    if (profileReqRef.current === reqId) {
+      setProfileError(true)
+      setProfileLoading(false)
+    }
   }, [getAuthHeaders])
 
   const loadJobs = useCallback(async (userId: string) => {
@@ -116,6 +162,40 @@ export default function App() {
       void deleteJobStemsFromCache(jobId)
       setJobs((prev) => prev.filter((j) => j.id !== jobId))
       if (activeJob?.id === jobId) setActiveJob(null)
+    }
+  }
+
+
+  const releaseOriginal = async (jobId: string) => {
+    if (!confirm('¿Liberar el audio original en la nube? Tus stems procesados se conservarán.')) return
+    setReleasingJobId(jobId)
+    try {
+      const headers = await getAuthHeaders()
+      const res = await fetch(`${API_URL}/api/audio/jobs/${jobId}/release-original`, {
+        method: 'POST',
+        headers,
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.detail || 'No se pudo liberar el audio original.')
+      }
+      const applyRelease = (j: AudioJob): AudioJob =>
+        j.id === jobId
+          ? {
+              ...j,
+              original_path: 'cleaned',
+              parameters: {
+                ...(j.parameters || {}),
+                original_released: true,
+              },
+            }
+          : j
+      setJobs((prev) => prev.map(applyRelease))
+      setActiveJob((curr) => (curr ? applyRelease(curr) : curr))
+    } catch (err: any) {
+      alert(err.message || 'Error liberando el audio original.')
+    } finally {
+      setReleasingJobId(null)
     }
   }
 
@@ -203,6 +283,15 @@ export default function App() {
     referenceFile?: File | null,
     extraFiles?: File[]
   ) => {
+    if (!profile) {
+      if (profileLoading) {
+        alert('Aún estamos verificando tu plan y créditos. Intenta de nuevo en unos segundos.')
+      } else {
+        void loadProfile(session.user.id)
+        alert('No pudimos verificar tu perfil aún (el servidor puede estar despertando). Reintenta en unos segundos.')
+      }
+      return
+    }
     if (!isAdmin && creditsSongs <= 0) {
       setPricingOpen(true)
       return
@@ -345,32 +434,48 @@ export default function App() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setPricingOpen(true)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
-                isAdmin
-                  ? 'bg-black/45 border-white/[0.08] text-zinc-200 hover:bg-white/[0.06]'
-                  : creditsSongs > 0
-                    ? 'bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/35 text-violet-100'
-                    : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/45 text-amber-200'
-              }`}
-            >
-              {isAdmin ? (
-                <>
-                  <Crown className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="uppercase">Founder</span>
-                  <span className="text-emerald-400">• ∞</span>
-                </>
-              ) : (
-                <>
-                  <Coins className={`w-3.5 h-3.5 ${creditsSongs > 0 ? 'text-violet-300' : 'text-amber-300'}`} />
-                  <span className="font-mono font-semibold">{creditsSongs}</span>
-                  <span>{creditsSongs === 1 ? 'crédito' : 'créditos'}</span>
-                  <span className="text-zinc-400 hidden sm:inline">• Recargar</span>
-                </>
-              )}
-            </button>
+            {!profile && profileLoading ? (
+              <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-white/[0.08] bg-black/45 text-xs text-zinc-400">
+                <RefreshCw className="w-3 h-3 animate-spin text-violet-300" />
+                <span>Verificando plan...</span>
+              </div>
+            ) : !profile && profileError ? (
+              <button
+                type="button"
+                onClick={() => void loadProfile(session.user.id)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-medium text-amber-200 transition cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reintentar perfil</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPricingOpen(true)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
+                  isAdmin
+                    ? 'bg-black/45 border-white/[0.08] text-zinc-200 hover:bg-white/[0.06]'
+                    : creditsSongs > 0
+                      ? 'bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/35 text-violet-100'
+                      : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/45 text-amber-200'
+                }`}
+              >
+                {isAdmin ? (
+                  <>
+                    <Crown className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="uppercase">Founder</span>
+                    <span className="text-emerald-400">• ∞</span>
+                  </>
+                ) : (
+                  <>
+                    <Coins className={`w-3.5 h-3.5 ${creditsSongs > 0 ? 'text-violet-300' : 'text-amber-300'}`} />
+                    <span className="font-mono font-semibold">{creditsSongs}</span>
+                    <span>{creditsSongs === 1 ? 'crédito' : 'créditos'}</span>
+                    <span className="text-zinc-400 hidden sm:inline">• Recargar</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               onClick={() => supabase.auth.signOut()}
@@ -420,6 +525,8 @@ export default function App() {
                 selectedJobId={activeJob?.id || null}
                 onSelect={selectJob}
                 onDelete={deleteJob}
+                onReleaseOriginal={releaseOriginal}
+                releasingJobId={releasingJobId}
               />
             </aside>
 

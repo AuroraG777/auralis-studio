@@ -1,4 +1,4 @@
-import { Clock, CheckCircle2, AlertCircle, Loader2, Trash2, Music } from 'lucide-react'
+import { Clock, CheckCircle2, AlertCircle, Loader2, Trash2, Music, HardDrive } from 'lucide-react'
 import type { AudioJob } from '../types/audio'
 
 interface JobHistoryProps {
@@ -6,6 +6,8 @@ interface JobHistoryProps {
   selectedJobId: string | null
   onSelect: (job: AudioJob) => void
   onDelete: (jobId: string) => void
+  onReleaseOriginal?: (jobId: string) => void
+  releasingJobId?: string | null
 }
 
 const MODULE_LABELS: Record<string, string> = {
@@ -16,7 +18,21 @@ const MODULE_LABELS: Record<string, string> = {
   youtube_download: 'YouTube Audio',
 }
 
-export function JobHistory({ jobs, selectedJobId, onSelect, onDelete }: JobHistoryProps) {
+function canReleaseOriginal(job: AudioJob): boolean {
+  if (job.status !== 'completed') return false
+  if (job.parameters?.original_released || job.parameters?.storage_cleaned) return false
+  const orig = (job.original_path || '').trim()
+  return Boolean(orig) && !['cleaned', 'released', 'youtube_pending'].includes(orig)
+}
+
+export function JobHistory({
+  jobs,
+  selectedJobId,
+  onSelect,
+  onDelete,
+  onReleaseOriginal,
+  releasingJobId,
+}: JobHistoryProps) {
   if (jobs.length === 0) return null
 
   return (
@@ -28,6 +44,10 @@ export function JobHistory({ jobs, selectedJobId, onSelect, onDelete }: JobHisto
         <span className="text-[11px] font-mono text-zinc-500">{jobs.length}</span>
       </div>
 
+      <div className="rounded-lg bg-black/30 border border-white/[0.06] px-2.5 py-2 text-[10px] text-zinc-400 leading-relaxed">
+        Descarga tus stems cuando termines y usa <span className="text-zinc-200 font-medium">Liberar original</span> para borrar solo el audio fuente y ahorrar espacio en la nube.
+      </div>
+
       <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
         {jobs.map((job) => {
           const isSelected = job.id === selectedJobId
@@ -35,6 +55,8 @@ export function JobHistory({ jobs, selectedJobId, onSelect, onDelete }: JobHisto
           const progress = typeof job.parameters?.progress === 'number' ? job.parameters.progress : job.status === 'queued' ? 5 : 15
           const progressMsg = job.parameters?.progress_msg || (job.status === 'queued' ? 'En cola...' : 'Procesando audio...')
           const eta = typeof job.parameters?.eta_seconds === 'number' ? job.parameters.eta_seconds : null
+          const showReleaseBtn = Boolean(onReleaseOriginal) && canReleaseOriginal(job)
+          const isReleasing = releasingJobId === job.id
 
           return (
             <div
@@ -58,6 +80,15 @@ export function JobHistory({ jobs, selectedJobId, onSelect, onDelete }: JobHisto
                         {Number(job.parameters?.semitones) > 0 ? `+${job.parameters?.semitones}` : job.parameters?.semitones} st
                       </span>
                     )}
+                    {job.parameters?.storage_cleaned ? (
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-500/20 text-zinc-300 border border-white/10">
+                        Audio limpiado
+                      </span>
+                    ) : job.parameters?.original_released ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-400/25">
+                        Original liberado
+                      </span>
+                    ) : null}
                     {job.created_at && (
                       <span className="text-zinc-500 font-mono">
                         {new Date(job.created_at).toLocaleString("es-CL", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
@@ -83,12 +114,34 @@ export function JobHistory({ jobs, selectedJobId, onSelect, onDelete }: JobHisto
                       e.stopPropagation()
                       onDelete(job.id)
                     }}
+                    title="Eliminar proyecto y sus archivos"
                     className="p-1 text-zinc-500 hover:text-red-400 rounded-md hover:bg-white/[0.06] cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
+
+              {showReleaseBtn && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    disabled={isReleasing}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onReleaseOriginal?.(job.id)
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-black/40 hover:bg-amber-500/15 border border-white/[0.09] hover:border-amber-400/35 text-[10px] text-zinc-300 hover:text-amber-200 transition cursor-pointer disabled:opacity-50"
+                  >
+                    {isReleasing ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <HardDrive className="w-3 h-3 text-amber-300" />
+                    )}
+                    <span>{isReleasing ? 'Liberando...' : 'Liberar original'}</span>
+                  </button>
+                </div>
+              )}
 
               {isWorking && (
                 <div className="space-y-1">

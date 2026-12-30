@@ -6,6 +6,7 @@ export interface AudioJob {
   title: string
   module: AudioModule
   status: 'queued' | 'processing' | 'completed' | 'failed'
+  original_path?: string
   parameters?: Record<string, any>
   duration_seconds?: number
   detected_bpm?: number
