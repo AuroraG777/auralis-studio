@@ -18,6 +18,7 @@ import {
   MicOff,
   Volume2,
   VolumeX,
+  SlidersHorizontal,
 } from 'lucide-react'
 import {
   VOCAL_PATTERNS,
@@ -31,6 +32,7 @@ import {
   parseGymParams,
   scheduleClickTick,
   scheduleWarmNote,
+  type ExercisePhrase,
   type PatternCategory,
   type PlayDirection,
   type PlayMode,
@@ -49,9 +51,27 @@ interface BreathRecord {
   date: string
 }
 
+interface RoundResult {
+  roundNumber: number
+  rootName: string
+  notes: number[]
+  outcomes: ('ok' | 'bad' | 'miss')[]
+  correct: number
+  wrong: number
+  total: number
+  percent: number
+}
+
+interface NoteBucket {
+  hits: number
+  total: number
+}
+
 const RANGE_STORAGE_KEY = 'auralis_vocal_gym_range_v1'
 const BREATH_STORAGE_KEY = 'auralis_vocal_gym_breath_v1'
 const HOLD_TO_LOCK_MS = 750
+const TUNE_TOLERANCE_CENTS = 45
+const LISTEN_NOTE_GAIN = 0.24
 
 const CATEGORY_TABS: { id: PatternCategory; label: string }[] = [
   { id: 'all', label: 'Todos' },
@@ -115,6 +135,7 @@ export function VocalGym() {
   const [direction, setDirection] = useState<PlayDirection>(initialUrl.direction || 'up_down')
   const [mode, setMode] = useState<PlayMode>(initialUrl.mode || 'listen_repeat')
   const [guideDuringRepeat, setGuideDuringRepeat] = useState<boolean>(true)
+  const [guideRepeatLevel, setGuideRepeatLevel] = useState<number>(0.25)
 
   const [isPlaying, setIsPlaying] = useState(false)
   const [activeMidi, setActiveMidi] = useState<number | null>(null)
@@ -123,6 +144,7 @@ export function VocalGym() {
   const [countInBeat, setCountInBeat] = useState<number | null>(null)
   const [copiedLink, setCopiedLink] = useState(false)
   const [exportingMp3, setExportingMp3] = useState(false)
+  const [roundResults, setRoundResults] = useState<RoundResult[]>([])
 
   const [warmupIdx, setWarmupIdx] = useState(0)
   const [warmupRunning, setWarmupRunning] = useState(false)
@@ -135,6 +157,7 @@ export function VocalGym() {
 
   // Detección de afinación y rango por micrófono
   const [micActive, setMicActive] = useState(false)
+  const [echoCancel, setEchoCancel] = useState(false)
   const [micReading, setMicReading] = useState<PitchReading | null>(null)
   const [stableMic, setStableMic] = useState<PitchReading | null>(null)
   const [micError, setMicError] = useState<string | null>(null)
@@ -144,14 +167,21 @@ export function VocalGym() {
 
   const audioCtxRef = useRef<AudioContext | null>(null)
   const sessionGainRef = useRef<GainNode | null>(null)
+  const listenGainRef = useRef<GainNode | null>(null)
+  const repeatGuideGainRef = useRef<GainNode | null>(null)
   const activeSourcesRef = useRef<OscillatorNode[]>([])
   const runIdRef = useRef(0)
   const timersRef = useRef<number[]>([])
   const playingRef = useRef(false)
+  const phaseRef = useRef<'idle' | 'listen' | 'countin' | 'repeat'>('idle')
   const breathStartRef = useRef(0)
   const breathRafRef = useRef<number | null>(null)
 
   const micCleanupRef = useRef<(() => void) | null>(null)
+  const micActiveRef = useRef(false)
+  const echoCancelRef = useRef(false)
+  const guideDuringRepeatRef = useRef(true)
+  const guideRepeatLevelRef = useRef(0.25)
   const rangeMicTargetRef = useRef<'low' | 'high' | null>(null)
   const lowMidiRef = useRef(lowMidi)
   const highMidiRef = useRef(highMidi)
@@ -166,6 +196,15 @@ export function VocalGym() {
     prev: null,
     changedAt: 0,
   })
+  const activeNoteSlotRef = useRef<{
+    phraseIdx: number
+    noteIdx: number
+    targetMidi: number
+    prevMidi: number | null
+    startMs: number
+  } | null>(null)
+  const roundBucketsRef = useRef<Record<number, NoteBucket[]>>({})
+  const roundHadMicRef = useRef<Record<number, boolean>>({})
 
   useEffect(() => {
     rangeMicTargetRef.current = rangeMicTarget
@@ -175,6 +214,47 @@ export function VocalGym() {
     lowMidiRef.current = lowMidi
     highMidiRef.current = highMidi
   }, [lowMidi, highMidi])
+
+  useEffect(() => {
+    micActiveRef.current = micActive
+  }, [micActive])
+
+  useEffect(() => {
+    echoCancelRef.current = echoCancel
+  }, [echoCancel])
+
+  useEffect(() => {
+    guideDuringRepeatRef.current = guideDuringRepeat
+    if (repeatGuideGainRef.current && audioCtxRef.current) {
+      const target = guideDuringRepeat ? guideRepeatLevelRef.current : 0
+      repeatGuideGainRef.current.gain.setTargetAtTime(target, audioCtxRef.current.currentTime, 0.02)
+    }
+  }, [guideDuringRepeat])
+
+  useEffect(() => {
+    guideRepeatLevelRef.current = guideRepeatLevel
+    if (repeatGuideGainRef.current && audioCtxRef.current && guideDuringRepeatRef.current) {
+      repeatGuideGainRef.current.gain.setTargetAtTime(
+        guideRepeatLevel,
+        audioCtxRef.current.currentTime,
+        0.02
+      )
+    }
+  }, [guideRepeatLevel])
+
+  const setTrackedPhase = useCallback((next: 'idle' | 'listen' | 'countin' | 'repeat') => {
+    phaseRef.current = next
+    setPhase(next)
+  }, [])
+
+  const setTrackedActiveMidi = useCallback((next: number | null) => {
+    const now = performance.now()
+    const prevCurrent = activeMidiMetaRef.current.current
+    if (next !== prevCurrent) {
+      activeMidiMetaRef.current = { current: next, prev: prevCurrent, changedAt: now }
+    }
+    setActiveMidi(next)
+  }, [])
 
   const persistRange = useCallback((nextLow: number, nextHigh: number) => {
     const safeLow = Math.max(36, Math.min(83, nextLow))
@@ -191,11 +271,44 @@ export function VocalGym() {
     return next
   }, [])
 
+  const finalizeRound = useCallback((phraseIdx: number, phrase: ExercisePhrase) => {
+    activeNoteSlotRef.current = null
+    if (!roundHadMicRef.current[phraseIdx]) return
+
+    const buckets = roundBucketsRef.current[phraseIdx] || []
+    const outcomes: ('ok' | 'bad' | 'miss')[] = phrase.notes.map((_midi, nIdx) => {
+      const b = buckets[nIdx]
+      if (!b || b.total === 0) return 'miss'
+      if (b.total <= 2) return b.hits >= 1 ? 'ok' : 'bad'
+      return b.hits / b.total >= 0.45 ? 'ok' : 'bad'
+    })
+
+    const correct = outcomes.filter((o) => o === 'ok').length
+    const total = phrase.notes.length
+    const wrong = total - correct
+    const percent = total > 0 ? Math.round((correct / total) * 100) : 0
+
+    setRoundResults((prev) => {
+      const next: RoundResult = {
+        roundNumber: phraseIdx + 1,
+        rootName: phrase.rootName,
+        notes: phrase.notes,
+        outcomes,
+        correct,
+        wrong,
+        total,
+        percent,
+      }
+      return [...prev, next]
+    })
+  }, [])
+
   const stopMic = useCallback(() => {
     if (micCleanupRef.current) {
       micCleanupRef.current()
       micCleanupRef.current = null
     }
+    micActiveRef.current = false
     setMicActive(false)
     setMicReading(null)
     setStableMic(null)
@@ -206,80 +319,112 @@ export function VocalGym() {
     setHoldProgress(0)
   }, [])
 
-  const startMic = useCallback(async () => {
-    if (micCleanupRef.current) return true
-    setMicError(null)
-    let failed = false
-    const cleanup = await startMicPitchMonitor({
-      onError: (msg) => {
-        failed = true
-        setMicError(msg)
-        setMicActive(false)
-        setRangeMicTarget(null)
-        rangeMicTargetRef.current = null
-      },
-      onPitch: (reading) => {
-        const now = performance.now()
-        setMicReading(reading)
-        const fresh = smoothBufRef.current.filter((item) => now - item.atMs <= 240)
-        if (reading && reading.clarity >= 0.7 && reading.roundedMidi >= 36 && reading.roundedMidi <= 84) {
-          fresh.push({ midi: reading.midi, reading, atMs: now })
-          if (fresh.length > 5) fresh.splice(0, fresh.length - 5)
-        }
-        smoothBufRef.current = fresh
-        if (fresh.length > 0) {
-          const sorted = [...fresh].sort((a, b) => a.midi - b.midi)
-          setStableMic(sorted[Math.floor(sorted.length / 2)].reading)
-        } else {
-          setStableMic(null)
-        }
+  const startMic = useCallback(
+    async (overrideEcho?: boolean) => {
+      if (micCleanupRef.current) return true
+      setMicError(null)
+      const useEcho = overrideEcho ?? echoCancelRef.current
+      let failed = false
+      const cleanup = await startMicPitchMonitor({
+        echoCancellation: useEcho,
+        onError: (msg) => {
+          failed = true
+          setMicError(msg)
+          micActiveRef.current = false
+          setMicActive(false)
+          setRangeMicTarget(null)
+          rangeMicTargetRef.current = null
+        },
+        onPitch: (reading) => {
+          const now = performance.now()
+          setMicReading(reading)
 
-        const target = rangeMicTargetRef.current
-        if (!target) return
-        if (!reading || reading.clarity < 0.65 || reading.roundedMidi < 36 || reading.roundedMidi > 84) {
-          if (micHoldRef.current.midi !== null && now - micHoldRef.current.lastSeenMs > 220) {
+          const fresh = smoothBufRef.current.filter((item) => now - item.atMs <= 240)
+          if (reading && reading.clarity >= 0.7 && reading.roundedMidi >= 36 && reading.roundedMidi <= 84) {
+            fresh.push({ midi: reading.midi, reading, atMs: now })
+            if (fresh.length > 5) fresh.splice(0, fresh.length - 5)
+          }
+          smoothBufRef.current = fresh
+          if (fresh.length > 0) {
+            const sorted = [...fresh].sort((a, b) => a.midi - b.midi)
+            setStableMic(sorted[Math.floor(sorted.length / 2)].reading)
+          } else {
+            setStableMic(null)
+          }
+
+          // Registro de aciertos/errores por nota durante el turno de canto
+          const slot = activeNoteSlotRef.current
+          if (playingRef.current && phaseRef.current === 'repeat' && slot) {
+            roundHadMicRef.current[slot.phraseIdx] = true
+            if (reading && reading.clarity >= 0.68 && reading.roundedMidi >= 36 && reading.roundedMidi <= 84) {
+              const withinLagGrace = now - slot.startMs < 75
+              const matchesPrev =
+                slot.prevMidi !== null &&
+                slot.prevMidi !== slot.targetMidi &&
+                Math.abs((reading.midi - slot.prevMidi) * 100) <= TUNE_TOLERANCE_CENTS + 5
+              if (!(withinLagGrace && matchesPrev)) {
+                const buckets = roundBucketsRef.current[slot.phraseIdx]
+                if (buckets && buckets[slot.noteIdx]) {
+                  buckets[slot.noteIdx].total += 1
+                  const diffCents = Math.abs((reading.midi - slot.targetMidi) * 100)
+                  if (diffCents <= TUNE_TOLERANCE_CENTS) {
+                    buckets[slot.noteIdx].hits += 1
+                  }
+                }
+              }
+            }
+          }
+
+          const target = rangeMicTargetRef.current
+          if (!target) return
+
+          if (!reading || reading.clarity < 0.65 || reading.roundedMidi < 36 || reading.roundedMidi > 84) {
+            if (micHoldRef.current.midi !== null && now - micHoldRef.current.lastSeenMs > 220) {
+              micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
+              setHoldProgress(0)
+            }
+            return
+          }
+
+          if (micHoldRef.current.midi !== reading.roundedMidi) {
+            micHoldRef.current = { midi: reading.roundedMidi, sinceMs: now, lastSeenMs: now }
+            setHoldProgress(0)
+            return
+          }
+
+          micHoldRef.current.lastSeenMs = now
+          const elapsed = now - micHoldRef.current.sinceMs
+          const prog = Math.min(1, elapsed / HOLD_TO_LOCK_MS)
+          setHoldProgress(prog)
+
+          if (elapsed >= HOLD_TO_LOCK_MS) {
+            const detected = reading.roundedMidi
+            if (target === 'low') {
+              const nextHigh = detected >= highMidiRef.current - 3 ? Math.min(84, detected + 7) : highMidiRef.current
+              const saved = persistRange(detected, nextHigh)
+              setMicSavedMsg(`Nota grave guardada: ${midiToNote(saved.low)}`)
+            } else {
+              const nextLow = detected <= lowMidiRef.current + 3 ? Math.max(36, detected - 7) : lowMidiRef.current
+              const saved = persistRange(nextLow, detected)
+              setMicSavedMsg(`Nota aguda guardada: ${midiToNote(saved.high)}`)
+            }
+            rangeMicTargetRef.current = null
+            setRangeMicTarget(null)
             micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
             setHoldProgress(0)
+            window.setTimeout(() => setMicSavedMsg(null), 3500)
           }
-          return
-        }
+        },
+      })
 
-        if (micHoldRef.current.midi !== reading.roundedMidi) {
-          micHoldRef.current = { midi: reading.roundedMidi, sinceMs: now, lastSeenMs: now }
-          setHoldProgress(0)
-          return
-        }
-
-        micHoldRef.current.lastSeenMs = now
-        const elapsed = now - micHoldRef.current.sinceMs
-        const prog = Math.min(1, elapsed / HOLD_TO_LOCK_MS)
-        setHoldProgress(prog)
-
-        if (elapsed >= HOLD_TO_LOCK_MS) {
-          const detected = reading.roundedMidi
-          if (target === 'low') {
-            const nextHigh = detected >= highMidiRef.current - 3 ? Math.min(84, detected + 7) : highMidiRef.current
-            const saved = persistRange(detected, nextHigh)
-            setMicSavedMsg(`Nota grave guardada: ${midiToNote(saved.low)}`)
-          } else {
-            const nextLow = detected <= lowMidiRef.current + 3 ? Math.max(36, detected - 7) : lowMidiRef.current
-            const saved = persistRange(nextLow, detected)
-            setMicSavedMsg(`Nota aguda guardada: ${midiToNote(saved.high)}`)
-          }
-          rangeMicTargetRef.current = null
-          setRangeMicTarget(null)
-          micHoldRef.current = { midi: null, sinceMs: 0, lastSeenMs: 0 }
-          setHoldProgress(0)
-          window.setTimeout(() => setMicSavedMsg(null), 3500)
-        }
-      },
-    })
-
-    if (failed) return false
-    micCleanupRef.current = cleanup
-    setMicActive(true)
-    return true
-  }, [persistRange])
+      if (failed) return false
+      micCleanupRef.current = cleanup
+      micActiveRef.current = true
+      setMicActive(true)
+      return true
+    },
+    [persistRange]
+  )
 
   const toggleMic = useCallback(() => {
     if (micActive) {
@@ -288,6 +433,16 @@ export function VocalGym() {
       void startMic()
     }
   }, [micActive, stopMic, startMic])
+
+  const toggleEchoCancel = useCallback(async () => {
+    const next = !echoCancelRef.current
+    echoCancelRef.current = next
+    setEchoCancel(next)
+    if (micActiveRef.current) {
+      stopMic()
+      await startMic(next)
+    }
+  }, [stopMic, startMic])
 
   const toggleRangeMicDetect = useCallback(
     async (target: 'low' | 'high') => {
@@ -343,6 +498,22 @@ export function VocalGym() {
       }
       sessionGainRef.current = null
     }
+    if (listenGainRef.current) {
+      try {
+        listenGainRef.current.disconnect()
+      } catch {
+        // ignore
+      }
+      listenGainRef.current = null
+    }
+    if (repeatGuideGainRef.current) {
+      try {
+        repeatGuideGainRef.current.disconnect()
+      } catch {
+        // ignore
+      }
+      repeatGuideGainRef.current = null
+    }
 
     const sources = activeSourcesRef.current
     activeSourcesRef.current = []
@@ -360,26 +531,18 @@ export function VocalGym() {
     })
   }, [])
 
-  const setTrackedActiveMidi = useCallback((next: number | null) => {
-    const now = performance.now()
-    const prevCurrent = activeMidiMetaRef.current.current
-    if (next !== prevCurrent) {
-      activeMidiMetaRef.current = { current: next, prev: prevCurrent, changedAt: now }
-    }
-    setActiveMidi(next)
-  }, [])
-
   const stopSequence = useCallback(() => {
     runIdRef.current += 1
     playingRef.current = false
     clearScheduledTimers()
     killAudioSession()
     activeMidiMetaRef.current = { current: null, prev: null, changedAt: 0 }
+    activeNoteSlotRef.current = null
     setIsPlaying(false)
     setActiveMidi(null)
-    setPhase('idle')
+    setTrackedPhase('idle')
     setCountInBeat(null)
-  }, [clearScheduledTimers, killAudioSession])
+  }, [clearScheduledTimers, killAudioSession, setTrackedPhase])
 
   useEffect(() => {
     return () => {
@@ -429,6 +592,19 @@ export function VocalGym() {
     sessionGain.connect(ctx.destination)
     sessionGainRef.current = sessionGain
 
+    const listenGain = ctx.createGain()
+    listenGain.gain.setValueAtTime(1, ctx.currentTime)
+    listenGain.connect(sessionGain)
+    listenGainRef.current = listenGain
+
+    const repeatGuideGain = ctx.createGain()
+    repeatGuideGain.gain.setValueAtTime(
+      guideDuringRepeatRef.current ? guideRepeatLevelRef.current : 0,
+      ctx.currentTime
+    )
+    repeatGuideGain.connect(sessionGain)
+    repeatGuideGainRef.current = repeatGuideGain
+
     const runId = runIdRef.current
     const isCurrentRun = () => playingRef.current && runIdRef.current === runId
 
@@ -436,10 +612,14 @@ export function VocalGym() {
     const beatSec = 60 / bpm
     const gapBetweenPhrases = mode === 'listen_repeat' ? beatSec : Math.max(0.45, stepSec * 2)
 
+    roundBucketsRef.current = {}
+    roundHadMicRef.current = {}
+    setRoundResults([])
+
     playingRef.current = true
     setIsPlaying(true)
     setActivePhraseIdx(0)
-    setPhase('listen')
+    setTrackedPhase(mode === 'continuous' ? 'repeat' : 'listen')
     setCountInBeat(null)
 
     let offsetSec = 0.08
@@ -451,8 +631,12 @@ export function VocalGym() {
         window.setTimeout(() => {
           if (!isCurrentRun()) return
           setActivePhraseIdx(pIdx)
-          setPhase('listen')
+          setTrackedPhase(mode === 'continuous' ? 'repeat' : 'listen')
           setCountInBeat(null)
+          if (mode === 'continuous') {
+            roundBucketsRef.current[pIdx] = phrase.notes.map(() => ({ hits: 0, total: 0 }))
+            if (micActiveRef.current) roundHadMicRef.current[pIdx] = true
+          }
         }, phraseStartMs)
       )
 
@@ -462,14 +646,15 @@ export function VocalGym() {
         const noteDur = isLast ? stepSec * 1.85 : stepSec * 0.88
         const adv = isLast ? stepSec * 2 : stepSec
         const noteStartSec = offsetSec
+        const prevMidi = nIdx > 0 ? phrase.notes[nIdx - 1] : null
 
         const noteNodes = scheduleWarmNote(
           ctx,
-          sessionGain,
+          listenGain,
           midiToFreq(midi),
           baseCtxTime + noteStartSec,
           noteDur,
-          0.22
+          LISTEN_NOTE_GAIN
         )
         activeSourcesRef.current.push(...noteNodes)
 
@@ -477,6 +662,15 @@ export function VocalGym() {
           window.setTimeout(() => {
             if (!isCurrentRun()) return
             setTrackedActiveMidi(midi)
+            if (mode === 'continuous') {
+              activeNoteSlotRef.current = {
+                phraseIdx: pIdx,
+                noteIdx: nIdx,
+                targetMidi: midi,
+                prevMidi,
+                startMs: performance.now(),
+              }
+            }
           }, Math.max(0, Math.round(noteStartSec * 1000)))
         )
 
@@ -507,7 +701,8 @@ export function VocalGym() {
           timersRef.current.push(
             window.setTimeout(() => {
               if (!isCurrentRun()) return
-              setPhase('countin')
+              activeNoteSlotRef.current = null
+              setTrackedPhase('countin')
               setCountInBeat(beatNum)
             }, Math.max(0, Math.round(tickSec * 1000)))
           )
@@ -531,7 +726,9 @@ export function VocalGym() {
         timersRef.current.push(
           window.setTimeout(() => {
             if (!isCurrentRun()) return
-            setPhase('repeat')
+            roundBucketsRef.current[pIdx] = phrase.notes.map(() => ({ hits: 0, total: 0 }))
+            if (micActiveRef.current) roundHadMicRef.current[pIdx] = true
+            setTrackedPhase('repeat')
             setCountInBeat(null)
           }, Math.max(0, Math.round(repeatStartSec * 1000)))
         )
@@ -542,23 +739,30 @@ export function VocalGym() {
           const noteDur = isLast ? stepSec * 1.85 : stepSec * 0.88
           const adv = isLast ? stepSec * 2 : stepSec
           const noteStartSec = repCursor
+          const prevMidi = nIdx > 0 ? phrase.notes[nIdx - 1] : null
 
-          if (guideDuringRepeat) {
-            const noteNodes = scheduleWarmNote(
-              ctx,
-              sessionGain,
-              midiToFreq(midi),
-              baseCtxTime + noteStartSec,
-              noteDur,
-              0.18
-            )
-            activeSourcesRef.current.push(...noteNodes)
-          }
+          // En el turno de canto las notas pasan por repeatGuideGain para bajar volumen en vivo
+          const noteNodes = scheduleWarmNote(
+            ctx,
+            repeatGuideGain,
+            midiToFreq(midi),
+            baseCtxTime + noteStartSec,
+            noteDur,
+            LISTEN_NOTE_GAIN
+          )
+          activeSourcesRef.current.push(...noteNodes)
 
           timersRef.current.push(
             window.setTimeout(() => {
               if (!isCurrentRun()) return
               setTrackedActiveMidi(midi)
+              activeNoteSlotRef.current = {
+                phraseIdx: pIdx,
+                noteIdx: nIdx,
+                targetMidi: midi,
+                prevMidi,
+                startMs: performance.now(),
+              }
             }, Math.max(0, Math.round(noteStartSec * 1000)))
           )
 
@@ -572,8 +776,21 @@ export function VocalGym() {
           }, Math.max(0, Math.round(repCursor * 1000)))
         )
 
+        timersRef.current.push(
+          window.setTimeout(() => {
+            if (!isCurrentRun()) return
+            finalizeRound(pIdx, phrase)
+          }, Math.max(0, Math.round((repCursor + 0.12) * 1000)))
+        )
+
         offsetSec = repeatStartSec + snappedBeats * beatSec + gapBetweenPhrases
       } else {
+        timersRef.current.push(
+          window.setTimeout(() => {
+            if (!isCurrentRun()) return
+            finalizeRound(pIdx, phrase)
+          }, Math.max(0, Math.round((offsetSec + 0.12) * 1000)))
+        )
         offsetSec += gapBetweenPhrases
       }
     })
@@ -582,21 +799,21 @@ export function VocalGym() {
       window.setTimeout(() => {
         if (!isCurrentRun()) return
         stopSequence()
-      }, Math.max(0, Math.round((offsetSec + 0.15) * 1000)))
+      }, Math.max(0, Math.round((offsetSec + 0.2) * 1000)))
     )
-  }, [phrases, bpm, subdivision, mode, guideDuringRepeat, ensureAudioCtx, stopSequence, setTrackedActiveMidi])
+  }, [phrases, bpm, subdivision, mode, ensureAudioCtx, stopSequence, setTrackedActiveMidi, setTrackedPhase, finalizeRound])
 
   useEffect(() => {
     if (isPlaying) {
       stopSequence()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [patternId, lowMidi, highMidi, bpm, subdivision, direction, mode, guideDuringRepeat])
+  }, [patternId, lowMidi, highMidi, bpm, subdivision, direction, mode])
 
   const auditionNote = useCallback(
     (midi: number) => {
       const ctx = ensureAudioCtx()
-      scheduleWarmNote(ctx, ctx.destination, midiToFreq(midi), ctx.currentTime + 0.01, 0.55, 0.24)
+      scheduleWarmNote(ctx, ctx.destination, midiToFreq(midi), ctx.currentTime + 0.01, 0.55, LISTEN_NOTE_GAIN)
       setActiveMidi(midi)
       window.setTimeout(() => {
         setActiveMidi((curr) => (curr === midi && !playingRef.current ? null : curr))
@@ -649,6 +866,7 @@ export function VocalGym() {
         subdivision,
         mode,
         guideDuringRepeat,
+        guideRepeatScale: guideRepeatLevel,
       })
     } catch (err) {
       alert(err instanceof Error ? err.message : 'No se pudo exportar el ejercicio en MP3.')
@@ -782,39 +1000,34 @@ export function VocalGym() {
     ? ((activeWarmup.durationSec - warmupLeft) / activeWarmup.durationSec) * 100
     : 0
 
+  // Evaluación binaria estricta solo en el turno de canto
   const pitchFeedback = useMemo((): { label: string; className: string } | null => {
-    if (!micActive || !stableMic || activeMidi === null || phase === 'countin' || phase === 'idle') {
+    if (!micActive || !stableMic || activeMidi === null || phase !== 'repeat') {
       return null
     }
-    const rawDiff = Math.round((stableMic.midi - activeMidi) * 100)
-    if (Math.abs(rawDiff) <= 45) {
+    const rawDiff = Math.abs(Math.round((stableMic.midi - activeMidi) * 100))
+    if (rawDiff <= TUNE_TOLERANCE_CENTS) {
       return { label: ' (Afinado)', className: ' text-emerald-300' }
     }
     const meta = activeMidiMetaRef.current
-    const now = performance.now()
-    if (meta.prev !== null && now - meta.changedAt <= 280) {
-      const prevDiff = Math.round((stableMic.midi - meta.prev) * 100)
-      if (Math.abs(prevDiff) <= 45) {
-        return { label: ' (Cambiando...)', className: ' text-sky-300' }
+    if (meta.prev !== null && meta.prev !== activeMidi && performance.now() - meta.changedAt <= 120) {
+      const prevDiff = Math.abs(Math.round((stableMic.midi - meta.prev) * 100))
+      if (prevDiff <= TUNE_TOLERANCE_CENTS) {
+        return null
       }
     }
-    const absDiff = Math.abs(rawDiff)
-    const octaves = Math.round(absDiff / 1200)
-    if (octaves >= 1 && Math.abs(absDiff - octaves * 1200) <= 55) {
-      const dir = rawDiff > 0 ? 'arriba' : 'abajo'
-      const octWord = octaves === 1 ? '1 octava' : `${octaves} octavas`
-      return { label: ` (${octWord} ${dir})`, className: ' text-sky-300' }
-    }
-    if (absDiff < 150) {
-      return {
-        label: rawDiff > 0 ? ` (+${rawDiff}¢ alta)` : ` (${rawDiff}¢ baja)`,
-        className: ' text-amber-300',
-      }
-    }
-    return { label: ' (Otra nota)', className: ' text-amber-300' }
+    return { label: ' (No afinado)', className: ' text-rose-300' }
   }, [micActive, stableMic, activeMidi, phase])
-  const sungMidi = stableMic ? stableMic.roundedMidi : null
+
+  const showSungDot = micActive && phase !== 'listen' && phase !== 'countin'
+  const sungMidi = showSungDot && stableMic ? stableMic.roundedMidi : null
   const tunerOffsetPct = micReading ? Math.max(4, Math.min(96, 50 + (micReading.cents / 50) * 46)) : 50
+
+  const latestRound = roundResults.length ? roundResults[roundResults.length - 1] : null
+  const avgRoundPct = useMemo(() => {
+    if (!roundResults.length) return 0
+    return Math.round(roundResults.reduce((acc, r) => acc + r.percent, 0) / roundResults.length)
+  }, [roundResults])
 
   return (
     <section className="space-y-5">
@@ -1104,19 +1317,36 @@ export function VocalGym() {
                   </div>
 
                   {mode === 'listen_repeat' && (
-                    <button
-                      type="button"
-                      onClick={() => setGuideDuringRepeat((v) => !v)}
-                      title="Reproducir la melodía de guía mientras cantas en tu turno"
-                      className={`px-3 py-1.5 rounded-xl text-xs border flex items-center gap-1.5 transition cursor-pointer ${
-                        guideDuringRepeat
-                          ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
-                          : 'bg-black/40 border-white/[0.08] text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {guideDuringRepeat ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-                      <span>{guideDuringRepeat ? 'Guía al cantar' : 'Solo click'}</span>
-                    </button>
+                    <div className="flex items-center gap-2 px-2.5 py-1 rounded-xl bg-black/40 border border-white/[0.08]">
+                      <button
+                        type="button"
+                        onClick={() => setGuideDuringRepeat((v) => !v)}
+                        title="Reproducir el piano guía más bajo mientras cantas"
+                        className={`text-xs flex items-center gap-1.5 transition cursor-pointer ${
+                          guideDuringRepeat ? 'text-emerald-200' : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {guideDuringRepeat ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                        <span>{guideDuringRepeat ? 'Guía suave' : 'Solo click'}</span>
+                      </button>
+                      {guideDuringRepeat && (
+                        <div className="flex items-center gap-1.5 pl-1 border-l border-white/[0.08]">
+                          <input
+                            type="range"
+                            min={0.05}
+                            max={0.8}
+                            step={0.05}
+                            value={guideRepeatLevel}
+                            onChange={(e) => setGuideRepeatLevel(Number(e.target.value))}
+                            title="Volumen del piano guía cuando cantas (en vivo)"
+                            className="w-16 auralis-slider"
+                          />
+                          <span className="text-[10px] font-mono text-zinc-300 w-7 text-right">
+                            {Math.round(guideRepeatLevel * 100)}%
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   <button
@@ -1132,6 +1362,22 @@ export function VocalGym() {
                     {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
                     <span>{micActive ? 'Mic activo' : 'Afinador mic'}</span>
                   </button>
+
+                  {micActive && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleEchoCancel()}
+                      title="Activa la cancelación de eco del navegador si cantas sin audífonos"
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] border flex items-center gap-1.5 transition cursor-pointer ${
+                        echoCancel
+                          ? 'bg-violet-500/20 border-violet-400/45 text-violet-200'
+                          : 'bg-black/40 border-white/[0.08] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      <span>{echoCancel ? 'Filtro eco ON' : 'Filtro eco'}</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1182,17 +1428,18 @@ export function VocalGym() {
                         : phase === 'countin' && countInBeat !== null
                           ? `Prepárate para entrar: ${countInBeat} de 3...`
                           : phase === 'repeat'
-                            ? guideDuringRepeat
-                              ? '¡Tu turno! Canta junto a la guía'
-                              : '¡Tu turno! Repite la frase solo con el pulso'
+                            ? mode === 'continuous'
+                              ? 'Cantando en continuo...'
+                              : guideDuringRepeat
+                                ? `¡Tu turno! Guía al ${Math.round(guideRepeatLevel * 100)}%`
+                                : '¡Tu turno! Solo con el pulso'
                             : `${phrases.length} frases preparadas (${midiToNote(lowMidi)}–${midiToNote(highMidi)})`}
                     </div>
                     <div className="text-[11px] text-zinc-400 font-mono">
-                      Frase {Math.min(activePhraseIdx + 1, phrases.length)} / {phrases.length}
+                      Vuelta {Math.min(activePhraseIdx + 1, phrases.length)} / {phrases.length}
                       {activeMidi !== null ? ` · Guía: ${midiToNote(activeMidi)}` : ''}
-                      {micActive && stableMic
-                        ? ` · ${phase === 'listen' ? 'Mic' : 'Tu voz'}: ${stableMic.noteName}`
-                        : ''}
+                      {phase === 'listen' && micActive ? ' · Evaluación pausada mientras escuchas' : ''}
+                      {phase === 'repeat' && micActive && stableMic ? ` · Tu voz: ${stableMic.noteName}` : ''}
                       {pitchFeedback && (
                         <span className={pitchFeedback.className}>{pitchFeedback.label}</span>
                       )}
@@ -1242,9 +1489,84 @@ export function VocalGym() {
                 </div>
               </div>
 
+              {latestRound ? (
+                <div className="glass-card rounded-xl p-3.5 space-y-2.5 border border-white/[0.08]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full font-mono font-semibold border ${
+                          latestRound.percent >= 75
+                            ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                            : latestRound.percent >= 45
+                              ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                              : 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                        }`}
+                      >
+                        {latestRound.percent}% logrado
+                      </span>
+                      <span className="font-medium text-white">
+                        Vuelta {latestRound.roundNumber} ({latestRound.rootName})
+                      </span>
+                      <span className="text-zinc-400 font-mono text-[11px]">
+                        {latestRound.correct} bien · {latestRound.wrong} mal
+                      </span>
+                    </div>
+                    {roundResults.length > 1 && (
+                      <span className="text-[11px] font-mono text-zinc-400">
+                        Promedio: <span className="text-white">{avgRoundPct}%</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {latestRound.notes.map((midi, idx) => {
+                      const out = latestRound.outcomes[idx]
+                      return (
+                        <span
+                          key={`${latestRound.roundNumber}-${idx}`}
+                          title={out === 'ok' ? 'Afinado' : out === 'bad' ? 'No afinado' : 'Sin voz detectada'}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${
+                            out === 'ok'
+                              ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                              : out === 'bad'
+                                ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+                                : 'bg-white/[0.04] border-white/[0.1] text-zinc-500'
+                          }`}
+                        >
+                          {midiToNote(midi)}
+                        </span>
+                      )
+                    })}
+                  </div>
+
+                  {roundResults.length > 1 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.06]">
+                      {roundResults.map((r) => (
+                        <span
+                          key={r.roundNumber}
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                            r.percent >= 75
+                              ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-300'
+                              : r.percent >= 45
+                                ? 'bg-amber-500/10 border-amber-400/25 text-amber-200'
+                                : 'bg-rose-500/10 border-rose-400/25 text-rose-300'
+                          }`}
+                        >
+                          V{r.roundNumber} {r.percent}%
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : !micActive && isPlaying ? (
+                <div className="rounded-lg bg-black/35 border border-white/[0.06] px-3 py-2 text-[11px] text-zinc-400">
+                  Activa <span className="text-zinc-200">Afinador mic</span> para ver tu porcentaje logrado al final de cada vuelta.
+                </div>
+              ) : null}
+
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
-                  <span>Toca cualquier tecla para escuchar la referencia · con el mic activo usa audífonos</span>
+                  <span>Toca cualquier tecla para escuchar la referencia · con el mic activo usa audífonos o baja la guía</span>
                   <div className="flex items-center gap-3">
                     <span className="flex items-center gap-1">
                       <span className="w-2.5 h-2.5 rounded-sm bg-violet-500 inline-block" /> Escucha
@@ -1266,7 +1588,7 @@ export function VocalGym() {
                     {pianoLayout.whiteKeys.map((k) => {
                       const isActive = activeMidi === k.midi
                       const isRoot = currentPhrase?.rootMidi === k.midi
-                      const isSung = micActive && sungMidi === k.midi
+                      const isSung = sungMidi === k.midi
                       const inRange = k.midi >= lowMidi && k.midi <= highMidi
                       const fill = isActive
                         ? phase === 'repeat'
@@ -1318,7 +1640,7 @@ export function VocalGym() {
                     {pianoLayout.blackKeys.map((k) => {
                       const isActive = activeMidi === k.midi
                       const isRoot = currentPhrase?.rootMidi === k.midi
-                      const isSung = micActive && sungMidi === k.midi
+                      const isSung = sungMidi === k.midi
                       const fill = isActive
                         ? phase === 'repeat'
                           ? '#34D399'
@@ -1549,7 +1871,7 @@ export function VocalGym() {
               <div>
                 <h2 className="text-base font-semibold text-white">Calcula tu registro vocal</h2>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Usa tu micrófono (100% local en el navegador) o elige las notas directo en el teclado.
+                  Usa tu micrófono (en el navegador, sin subir audio) o elige las notas directo en el teclado.
                 </p>
               </div>
               <button
@@ -1579,7 +1901,6 @@ export function VocalGym() {
               </div>
             )}
 
-            {/* Afinador en vivo */}
             <div className="glass-card rounded-xl p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-baseline gap-2.5">
@@ -1729,7 +2050,7 @@ export function VocalGym() {
                 {pianoLayout.whiteKeys.map((k) => {
                   const isEdge = k.midi === lowMidi || k.midi === highMidi
                   const isActive = activeMidi === k.midi
-                  const isSung = micActive && sungMidi === k.midi
+                  const isSung = micActive && stableMic?.roundedMidi === k.midi
                   const inRange = k.midi >= lowMidi && k.midi <= highMidi
                   const fill = isActive ? '#8B5CF6' : isEdge ? '#6EE7B7' : inRange ? '#F4F4F5' : '#9E9EA9'
                   return (
@@ -1773,7 +2094,7 @@ export function VocalGym() {
                 {pianoLayout.blackKeys.map((k) => {
                   const isEdge = k.midi === lowMidi || k.midi === highMidi
                   const isActive = activeMidi === k.midi
-                  const isSung = micActive && sungMidi === k.midi
+                  const isSung = micActive && stableMic?.roundedMidi === k.midi
                   const fill = isActive ? '#A78BFA' : isEdge ? '#10B981' : '#18181B'
                   return (
                     <g key={k.midi} onClick={() => auditionNote(k.midi)} className="cursor-pointer">

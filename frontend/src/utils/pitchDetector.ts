@@ -81,8 +81,7 @@ export function detectPitchFromBuffer(
     if (bestVal > YIN_FALLBACK_THRESHOLD) return null
   }
 
-  // Si YIN se enganchó en el 2do o 3er armónico (habitual en parlantes de laptop),
-  // revisar 2*lag y 3*lag: si el error ahí es claramente mucho menor, usar la fundamental real.
+  // Rescate de fundamental si YIN se enganchó en el 2.º o 3.er armónico
   let candidateLag = bestLag
   for (const mult of [2, 3]) {
     const target = Math.round(bestLag * mult)
@@ -98,7 +97,7 @@ export function detectPitchFromBuffer(
         localBest = lag
       }
     }
-    if (localMin < cmnd[candidateLag] * 0.55 && localMin < 0.12) {
+    if (localMin < cmnd[candidateLag] * 0.72 && localMin < 0.15) {
       candidateLag = localBest
     }
   }
@@ -141,6 +140,7 @@ export function detectPitchFromBuffer(
 export async function startMicPitchMonitor(options: {
   onPitch: (reading: PitchReading | null) => void
   onError?: (message: string) => void
+  echoCancellation?: boolean
 }): Promise<() => void> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     options.onError?.('El micrófono requiere HTTPS o localhost en este navegador.')
@@ -151,7 +151,7 @@ export async function startMicPitchMonitor(options: {
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: false,
+        echoCancellation: Boolean(options.echoCancellation),
         noiseSuppression: false,
         autoGainControl: false,
       },

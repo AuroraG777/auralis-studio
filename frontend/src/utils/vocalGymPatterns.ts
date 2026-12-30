@@ -420,8 +420,17 @@ export async function exportExerciseMp3(params: {
   subdivision: Subdivision
   mode: PlayMode
   guideDuringRepeat?: boolean
+  guideRepeatScale?: number
 }): Promise<void> {
-  const { pattern, phrases, bpm, subdivision, mode, guideDuringRepeat = true } = params
+  const {
+    pattern,
+    phrases,
+    bpm,
+    subdivision,
+    mode,
+    guideDuringRepeat = true,
+    guideRepeatScale = 0.25,
+  } = params
   if (!phrases.length) throw new Error('No hay frases para exportar.')
 
   const stepSec = (60 / bpm) * (subdivision === '16n' ? 0.25 : 0.5)
@@ -442,7 +451,7 @@ export async function exportExerciseMp3(params: {
   for (const phrase of phrases) {
     let phraseDur = 0
     phrase.notes.forEach((midi, idx) => {
-      const dur = idx === phrase.notes.length - 1 ? stepSec * 1.9 : stepSec * 0.96
+      const dur = idx === phrase.notes.length - 1 ? stepSec * 1.85 : stepSec * 0.88
       events.push({ type: 'note', freq: midiToFreq(midi), start: cursor, dur, gain: 0.24 })
       const advance = idx === phrase.notes.length - 1 ? stepSec * 2 : stepSec
       cursor += advance
@@ -464,11 +473,12 @@ export async function exportExerciseMp3(params: {
         events.push({ type: 'tick', start: repeatStart + b * beatSec, dur: 0.05, accent: false, freq: 680, gain: 0.08 })
       }
       if (guideDuringRepeat) {
+        const repeatGain = Math.max(0.02, 0.24 * Math.max(0.05, Math.min(1, guideRepeatScale)))
         let repCursor = repeatStart
         phrase.notes.forEach((midi, idx) => {
           const isLast = idx === phrase.notes.length - 1
-          const dur = isLast ? stepSec * 1.9 : stepSec * 0.96
-          events.push({ type: 'note', freq: midiToFreq(midi), start: repCursor, dur, gain: 0.18 })
+          const dur = isLast ? stepSec * 1.85 : stepSec * 0.88
+          events.push({ type: 'note', freq: midiToFreq(midi), start: repCursor, dur, gain: repeatGain })
           repCursor += isLast ? stepSec * 2 : stepSec
         })
       }
