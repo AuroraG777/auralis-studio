@@ -283,7 +283,7 @@ export default function App() {
         <header className="glass-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-4">
           <AuralisLogo size="md" />
 
-          {/* Selector de 4 Módulos en el Encabezado */}
+          {/* Selector de Secciones en el Encabezado */}
           <nav className="flex items-center gap-1 p-1 rounded-xl bg-black/45 border border-white/[0.07] overflow-x-auto max-w-full">
             {TOP_MODULES.map((m) => {
               const Icon = m.icon
@@ -310,23 +310,26 @@ export default function App() {
                 </button>
               )
             })}
-          </nav>
 
-          {/* Gimnasio Vocal, Admin, Créditos y Sesión */}
-          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setActiveView((v) => (v === 'gym' ? 'studio' : 'gym'))}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
+              onClick={() => setActiveView('gym')}
+              className={`relative px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2 transition whitespace-nowrap cursor-pointer ${
                 activeView === 'gym'
-                  ? 'bg-violet-500/25 border-violet-400/55 text-white glow-violet'
-                  : 'bg-black/45 border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+                  ? 'bg-violet-500/20 text-white border border-violet-400/50 shadow-[0_0_20px_-6px_rgba(139,92,246,0.75)]'
+                  : 'text-zinc-400 hover:text-zinc-100 border border-transparent hover:bg-white/[0.04]'
               }`}
             >
-              <Dumbbell className="w-3.5 h-3.5 text-violet-300" />
+              <Dumbbell className={`w-3.5 h-3.5 ${activeView === 'gym' ? 'text-violet-300' : 'text-zinc-500'}`} />
               <span>Vocal Gym</span>
+              {activeView === 'gym' && (
+                <span className="absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-gradient-to-r from-violet-400 via-fuchsia-300 to-indigo-400" />
+              )}
             </button>
+          </nav>
 
+          {/* Admin, Créditos y Sesión */}
+          <div className="flex items-center gap-2">
             {isAdmin && (
               <button
                 type="button"

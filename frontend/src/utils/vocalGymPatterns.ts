@@ -322,7 +322,7 @@ export function scheduleWarmNote(
   startTime: number,
   durationSec: number,
   gainLevel = 0.24
-): void {
+): OscillatorNode[] {
   const dur = Math.max(0.08, durationSec)
   const oscMain = ctx.createOscillator()
   const oscHarm = ctx.createOscillator()
@@ -356,25 +356,31 @@ export function scheduleWarmNote(
   oscHarm.start(startTime)
   oscMain.stop(startTime + dur + 0.08)
   oscHarm.stop(startTime + dur + 0.08)
+
+  return [oscMain, oscHarm]
 }
 
 export function scheduleClickTick(
   ctx: BaseAudioContext,
   dest: AudioNode,
   startTime: number,
-  accent = false
-): void {
+  accent = false,
+  options?: { freq?: number; gain?: number }
+): OscillatorNode {
   const osc = ctx.createOscillator()
   const env = ctx.createGain()
+  const freq = options?.freq ?? (accent ? 1050 : 760)
+  const peak = options?.gain ?? (accent ? 0.14 : 0.08)
   osc.type = 'sine'
-  osc.frequency.setValueAtTime(accent ? 1050 : 760, startTime)
+  osc.frequency.setValueAtTime(freq, startTime)
   env.gain.setValueAtTime(0.0001, startTime)
-  env.gain.linearRampToValueAtTime(accent ? 0.14 : 0.08, startTime + 0.004)
+  env.gain.linearRampToValueAtTime(peak, startTime + 0.004)
   env.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.045)
   osc.connect(env)
   env.connect(dest)
   osc.start(startTime)
   osc.stop(startTime + 0.05)
+  return osc
 }
 
 function floatTo16BitPCM(input: Float32Array): Int16Array {
@@ -418,11 +424,19 @@ export async function exportExerciseMp3(params: {
   if (!phrases.length) throw new Error('No hay frases para exportar.')
 
   const stepSec = (60 / bpm) * (subdivision === '16n' ? 0.25 : 0.5)
-  const gapSec = Math.max(0.45, stepSec * 2)
+  const beatSec = 60 / bpm
+  const gapBetweenPhrases = mode === 'listen_repeat' ? beatSec : Math.max(0.45, stepSec * 2)
   const sampleRate = 44100
 
   let cursor = 0.25
-  const events: { type: 'note' | 'tick'; freq?: number; start: number; dur: number; accent?: boolean }[] = []
+  const events: {
+    type: 'note' | 'tick'
+    freq?: number
+    start: number
+    dur: number
+    accent?: boolean
+    gain?: number
+  }[] = []
 
   for (const phrase of phrases) {
     let phraseDur = 0
@@ -435,14 +449,22 @@ export async function exportExerciseMp3(params: {
     })
 
     if (mode === 'listen_repeat') {
-      events.push({ type: 'tick', start: cursor + 0.05, dur: 0.05, accent: true })
-      const beatSec = 60 / bpm
-      for (let t = beatSec; t < phraseDur - 0.1; t += beatSec) {
-        events.push({ type: 'tick', start: cursor + t, dur: 0.05, accent: false })
+      const snappedBeats = Math.max(1, Math.ceil(phraseDur / beatSec - 1e-4))
+      const alignPad = Math.max(0, snappedBeats * beatSec - phraseDur)
+      const countInStart = cursor + alignPad
+
+      events.push({ type: 'tick', start: countInStart, dur: 0.05, freq: 880, gain: 0.17 })
+      events.push({ type: 'tick', start: countInStart + beatSec, dur: 0.05, freq: 880, gain: 0.14 })
+      events.push({ type: 'tick', start: countInStart + beatSec * 2, dur: 0.05, freq: 880, gain: 0.14 })
+
+      const repeatStart = countInStart + beatSec * 3
+      events.push({ type: 'tick', start: repeatStart, dur: 0.05, accent: true, freq: 1180, gain: 0.2 })
+      for (let b = 1; b < snappedBeats; b++) {
+        events.push({ type: 'tick', start: repeatStart + b * beatSec, dur: 0.05, accent: false, freq: 680, gain: 0.08 })
       }
-      cursor += phraseDur + gapSec
+      cursor = repeatStart + snappedBeats * beatSec + gapBetweenPhrases
     } else {
-      cursor += gapSec
+      cursor += gapBetweenPhrases
     }
   }
 
@@ -457,13 +479,16 @@ export async function exportExerciseMp3(params: {
     if (ev.type === 'note' && ev.freq) {
       scheduleWarmNote(offline, master, ev.freq, ev.start, ev.dur, 0.24)
     } else if (ev.type === 'tick') {
-      scheduleClickTick(offline, master, ev.start, Boolean(ev.accent))
+      scheduleClickTick(offline, master, ev.start, Boolean(ev.accent), {
+        freq: ev.freq,
+        gain: ev.gain,
+      })
     }
   }
 
   const rendered = await offline.startRendering()
   const blob = encodeStereoMp3(rendered, 128)
-  const modeTag = mode === 'listen_repeat' ? '_eco' : ''
+  const modeTag = mode === 'listen_repeat' ? '_eco_123' : ''
   const firstNote = phrases[0].rootName
   const lastNote = phrases[phrases.length - 1].rootName
   triggerDownload(blob, `auralis_vocalgym_${pattern.id}_${firstNote}-${lastNote}_${bpm}bpm${modeTag}.mp3`)

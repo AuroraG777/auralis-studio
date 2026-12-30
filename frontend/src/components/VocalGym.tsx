@@ -54,7 +54,7 @@ const CATEGORY_TABS: { id: PatternCategory; label: string }[] = [
   { id: 'tecnica', label: 'Técnica' },
 ]
 
-const NOTE_OPTIONS = Array.from({ length: 49 }, (_, i) => 36 + i) // C2..C6
+const NOTE_OPTIONS = Array.from({ length: 49 }, (_, i) => 36 + i)
 
 const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11])
 
@@ -113,22 +113,24 @@ export function VocalGym() {
   const [isPlaying, setIsPlaying] = useState(false)
   const [activeMidi, setActiveMidi] = useState<number | null>(null)
   const [activePhraseIdx, setActivePhraseIdx] = useState<number>(0)
-  const [phase, setPhase] = useState<'idle' | 'listen' | 'repeat'>('idle')
+  const [phase, setPhase] = useState<'idle' | 'listen' | 'countin' | 'repeat'>('idle')
+  const [countInBeat, setCountInBeat] = useState<number | null>(null)
   const [copiedLink, setCopiedLink] = useState(false)
   const [exportingMp3, setExportingMp3] = useState(false)
 
-  // Calentamiento guiado
   const [warmupIdx, setWarmupIdx] = useState(0)
   const [warmupRunning, setWarmupRunning] = useState(false)
   const [warmupLeft, setWarmupLeft] = useState(WARMUP_STEPS[0].durationSec)
 
-  // Respiración "sss" y rango manual
   const [breathRunning, setBreathRunning] = useState(false)
   const [breathElapsed, setBreathElapsed] = useState(0)
   const [breathRecords, setBreathRecords] = useState<BreathRecord[]>(() => loadBreathRecords())
   const [rangePickTarget, setRangePickTarget] = useState<'low' | 'high' | null>(null)
 
   const audioCtxRef = useRef<AudioContext | null>(null)
+  const sessionGainRef = useRef<GainNode | null>(null)
+  const activeSourcesRef = useRef<OscillatorNode[]>([])
+  const runIdRef = useRef(0)
   const timersRef = useRef<number[]>([])
   const playingRef = useRef(false)
   const breathStartRef = useRef(0)
@@ -152,25 +154,67 @@ export function VocalGym() {
     timersRef.current = []
   }, [])
 
+  const killAudioSession = useCallback(() => {
+    const ctx = audioCtxRef.current
+    const gain = sessionGainRef.current
+    if (gain) {
+      try {
+        if (ctx) {
+          gain.gain.cancelScheduledValues(ctx.currentTime)
+          gain.gain.setValueAtTime(0, ctx.currentTime)
+        }
+        gain.disconnect()
+      } catch {
+        // ignore
+      }
+      sessionGainRef.current = null
+    }
+
+    const sources = activeSourcesRef.current
+    activeSourcesRef.current = []
+    sources.forEach((osc) => {
+      try {
+        osc.stop()
+      } catch {
+        // ignore
+      }
+      try {
+        osc.disconnect()
+      } catch {
+        // ignore
+      }
+    })
+  }, [])
+
   const stopSequence = useCallback(() => {
+    runIdRef.current += 1
     playingRef.current = false
     clearScheduledTimers()
+    killAudioSession()
     setIsPlaying(false)
     setActiveMidi(null)
     setPhase('idle')
-  }, [clearScheduledTimers])
+    setCountInBeat(null)
+  }, [clearScheduledTimers, killAudioSession])
 
   useEffect(() => {
     return () => {
+      runIdRef.current += 1
       playingRef.current = false
       clearScheduledTimers()
+      killAudioSession()
       if (breathRafRef.current !== null) cancelAnimationFrame(breathRafRef.current)
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {})
         audioCtxRef.current = null
       }
     }
-  }, [clearScheduledTimers])
+  }, [clearScheduledTimers, killAudioSession])
+
+  const switchSubTab = (next: 'runs' | 'warmup' | 'breath') => {
+    if (next !== 'runs') stopSequence()
+    setSubTab(next)
+  }
 
   const filteredPatterns = useMemo(() => {
     if (category === 'all') return VOCAL_PATTERNS
@@ -194,13 +238,23 @@ export function VocalGym() {
     stopSequence()
 
     const ctx = ensureAudioCtx()
+    const sessionGain = ctx.createGain()
+    sessionGain.gain.setValueAtTime(1, ctx.currentTime)
+    sessionGain.connect(ctx.destination)
+    sessionGainRef.current = sessionGain
+
+    const runId = runIdRef.current
+    const isCurrentRun = () => playingRef.current && runIdRef.current === runId
+
     const stepSec = (60 / bpm) * (subdivision === '16n' ? 0.25 : 0.5)
-    const gapSec = Math.max(0.45, stepSec * 2)
     const beatSec = 60 / bpm
+    const gapBetweenPhrases = mode === 'listen_repeat' ? beatSec : Math.max(0.45, stepSec * 2)
 
     playingRef.current = true
     setIsPlaying(true)
     setActivePhraseIdx(0)
+    setPhase('listen')
+    setCountInBeat(null)
 
     let offsetSec = 0.08
     const baseCtxTime = ctx.currentTime
@@ -209,9 +263,10 @@ export function VocalGym() {
       const phraseStartMs = Math.max(0, Math.round(offsetSec * 1000))
       timersRef.current.push(
         window.setTimeout(() => {
-          if (!playingRef.current) return
+          if (!isCurrentRun()) return
           setActivePhraseIdx(pIdx)
           setPhase('listen')
+          setCountInBeat(null)
         }, phraseStartMs)
       )
 
@@ -222,10 +277,19 @@ export function VocalGym() {
         const adv = isLast ? stepSec * 2 : stepSec
         const noteStartSec = offsetSec
 
-        scheduleWarmNote(ctx, ctx.destination, midiToFreq(midi), baseCtxTime + noteStartSec, noteDur, 0.22)
+        const noteNodes = scheduleWarmNote(
+          ctx,
+          sessionGain,
+          midiToFreq(midi),
+          baseCtxTime + noteStartSec,
+          noteDur,
+          0.22
+        )
+        activeSourcesRef.current.push(...noteNodes)
+
         timersRef.current.push(
           window.setTimeout(() => {
-            if (!playingRef.current) return
+            if (!isCurrentRun()) return
             setActiveMidi(midi)
           }, Math.max(0, Math.round(noteStartSec * 1000)))
         )
@@ -236,32 +300,65 @@ export function VocalGym() {
 
       timersRef.current.push(
         window.setTimeout(() => {
-          if (!playingRef.current) return
+          if (!isCurrentRun()) return
           setActiveMidi(null)
         }, Math.max(0, Math.round(offsetSec * 1000)))
       )
 
       if (mode === 'listen_repeat') {
-        const repeatStartSec = offsetSec + 0.04
-        scheduleClickTick(ctx, ctx.destination, baseCtxTime + repeatStartSec, true)
-        for (let t = beatSec; t < phraseDur - 0.08; t += beatSec) {
-          scheduleClickTick(ctx, ctx.destination, baseCtxTime + repeatStartSec + t, false)
+        const snappedBeats = Math.max(1, Math.ceil(phraseDur / beatSec - 1e-4))
+        const alignPad = Math.max(0, snappedBeats * beatSec - phraseDur)
+        const countInStart = offsetSec + alignPad
+
+        for (let beatNum = 1; beatNum <= 3; beatNum++) {
+          const tickSec = countInStart + (beatNum - 1) * beatSec
+          const tickNode = scheduleClickTick(ctx, sessionGain, baseCtxTime + tickSec, beatNum === 1, {
+            freq: 880,
+            gain: beatNum === 1 ? 0.17 : 0.14,
+          })
+          activeSourcesRef.current.push(tickNode)
+
+          timersRef.current.push(
+            window.setTimeout(() => {
+              if (!isCurrentRun()) return
+              setPhase('countin')
+              setCountInBeat(beatNum)
+            }, Math.max(0, Math.round(tickSec * 1000)))
+          )
         }
+
+        const repeatStartSec = countInStart + 3 * beatSec
+        const downbeatNode = scheduleClickTick(ctx, sessionGain, baseCtxTime + repeatStartSec, true, {
+          freq: 1180,
+          gain: 0.2,
+        })
+        activeSourcesRef.current.push(downbeatNode)
+
+        for (let b = 1; b < snappedBeats; b++) {
+          const beatNode = scheduleClickTick(ctx, sessionGain, baseCtxTime + repeatStartSec + b * beatSec, false, {
+            freq: 680,
+            gain: 0.08,
+          })
+          activeSourcesRef.current.push(beatNode)
+        }
+
         timersRef.current.push(
           window.setTimeout(() => {
-            if (!playingRef.current) return
+            if (!isCurrentRun()) return
             setPhase('repeat')
+            setCountInBeat(null)
           }, Math.max(0, Math.round(repeatStartSec * 1000)))
         )
-        offsetSec += phraseDur + gapSec
+
+        offsetSec = repeatStartSec + snappedBeats * beatSec + gapBetweenPhrases
       } else {
-        offsetSec += gapSec
+        offsetSec += gapBetweenPhrases
       }
     })
 
     timersRef.current.push(
       window.setTimeout(() => {
-        if (!playingRef.current) return
+        if (!isCurrentRun()) return
         stopSequence()
       }, Math.max(0, Math.round((offsetSec + 0.15) * 1000)))
     )
@@ -357,7 +454,6 @@ export function VocalGym() {
     }
   }
 
-  // Temporizador de calentamiento guiado
   useEffect(() => {
     if (!warmupRunning) return
     const id = window.setInterval(() => {
@@ -389,7 +485,6 @@ export function VocalGym() {
     setWarmupLeft(WARMUP_STEPS[0].durationSec)
   }
 
-  // Cronómetro de respiración "sss"
   const toggleBreath = () => {
     if (!breathRunning) {
       breathStartRef.current = performance.now()
@@ -446,7 +541,6 @@ export function VocalGym() {
     return breathRecords.reduce((acc, r) => acc + r.seconds, 0) / breathRecords.length
   }, [breathRecords])
 
-  // Geometría del teclado SVG
   const pianoLayout = useMemo(() => {
     const startMidi = Math.max(36, Math.floor(Math.min(48, lowMidi) / 12) * 12)
     const endMidi = Math.min(84, Math.ceil(Math.max(72, highMidi) / 12) * 12)
@@ -487,7 +581,6 @@ export function VocalGym() {
 
   return (
     <section className="space-y-5">
-      {/* Encabezado del Gimnasio Vocal */}
       <div className="glass-panel rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
@@ -509,7 +602,7 @@ export function VocalGym() {
         <nav className="flex items-center gap-1 p-1 rounded-xl bg-black/45 border border-white/[0.07]">
           <button
             type="button"
-            onClick={() => setSubTab('runs')}
+            onClick={() => switchSubTab('runs')}
             className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
               subTab === 'runs'
                 ? 'bg-violet-500/20 text-white border border-violet-400/45'
@@ -521,7 +614,7 @@ export function VocalGym() {
           </button>
           <button
             type="button"
-            onClick={() => setSubTab('warmup')}
+            onClick={() => switchSubTab('warmup')}
             className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
               subTab === 'warmup'
                 ? 'bg-violet-500/20 text-white border border-violet-400/45'
@@ -533,7 +626,7 @@ export function VocalGym() {
           </button>
           <button
             type="button"
-            onClick={() => setSubTab('breath')}
+            onClick={() => switchSubTab('breath')}
             className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
               subTab === 'breath'
                 ? 'bg-violet-500/20 text-white border border-violet-400/45'
@@ -546,10 +639,8 @@ export function VocalGym() {
         </nav>
       </div>
 
-      {/* TAB 1: MELISMAS & RUNS */}
       {subTab === 'runs' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Izquierda: Catálogo de patrones */}
           <aside className="xl:col-span-4 glass-panel rounded-2xl p-4 space-y-3">
             <div className="flex flex-wrap gap-1.5">
               {CATEGORY_TABS.map((cat) => (
@@ -596,7 +687,6 @@ export function VocalGym() {
             </div>
           </aside>
 
-          {/* Derecha: Controles + Teclado SVG */}
           <div className="xl:col-span-8 space-y-5">
             <div className="glass-panel rounded-2xl p-5 space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -640,7 +730,6 @@ export function VocalGym() {
                 </div>
               </div>
 
-              {/* Presets de rango */}
               <div className="flex flex-wrap items-center gap-1.5">
                 {savedRange && (
                   <button
@@ -669,7 +758,6 @@ export function VocalGym() {
                 ))}
               </div>
 
-              {/* Controles de reproducción */}
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
                 <div className="md:col-span-2 space-y-1">
                   <label className="text-[11px] text-zinc-400">Desde</label>
@@ -762,7 +850,7 @@ export function VocalGym() {
                         : 'text-zinc-400 hover:text-white border border-transparent'
                     }`}
                   >
-                    Escucha → Repite
+                    Escucha → 1,2,3 → Repite
                   </button>
                   <button
                     type="button"
@@ -803,41 +891,75 @@ export function VocalGym() {
                 </div>
               )}
 
-              {/* Estado en vivo */}
               <div className="glass-card rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="px-3 py-1.5 rounded-lg bg-black/50 border border-white/[0.08] font-mono text-sm text-white">
-                    {currentPhrase ? currentPhrase.rootName : '—'}
+                  <div className="px-3 py-1.5 rounded-lg bg-black/50 border border-white/[0.08] font-mono text-sm text-white min-w-[48px] text-center">
+                    {phase === 'countin' && countInBeat !== null
+                      ? countInBeat
+                      : currentPhrase
+                        ? currentPhrase.rootName
+                        : '—'}
                   </div>
                   <div className="text-xs">
                     <div className="text-zinc-200 font-medium">
                       {phase === 'listen'
                         ? 'Escucha la frase...'
-                        : phase === 'repeat'
-                          ? '¡Tu turno! Repite la frase'
-                          : `${phrases.length} frases preparadas (${midiToNote(lowMidi)}–${midiToNote(highMidi)})`}
+                        : phase === 'countin' && countInBeat !== null
+                          ? `Prepárate para entrar: ${countInBeat} de 3...`
+                          : phase === 'repeat'
+                            ? '¡Tu turno! Repite la frase'
+                            : `${phrases.length} frases preparadas (${midiToNote(lowMidi)}–${midiToNote(highMidi)})`}
                     </div>
                     <div className="text-[11px] text-zinc-400 font-mono">
                       Frase {Math.min(activePhraseIdx + 1, phrases.length)} / {phrases.length}
                       {activeMidi !== null ? ` · Nota actual: ${midiToNote(activeMidi)}` : ''}
+                      {phase === 'countin' ? ' · Respira y entra en el pulso agudo' : ''}
                     </div>
                   </div>
                 </div>
 
-                <div
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-medium border ${
-                    phase === 'repeat'
-                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
-                      : phase === 'listen'
-                        ? 'bg-violet-500/20 border-violet-400/45 text-violet-200'
-                        : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
-                  }`}
-                >
-                  {phase === 'repeat' ? 'Repite' : phase === 'listen' ? 'Escucha' : 'Listo'}
+                <div className="flex items-center gap-2">
+                  {phase === 'countin' && (
+                    <div className="flex items-center gap-1.5">
+                      {[1, 2, 3].map((n) => (
+                        <span
+                          key={n}
+                          className={`w-6 h-6 rounded-full text-[11px] font-mono font-semibold flex items-center justify-center border transition ${
+                            countInBeat === n
+                              ? 'bg-amber-400 border-amber-200 text-zinc-950 scale-110 shadow-[0_0_12px_rgba(251,191,36,0.75)]'
+                              : countInBeat !== null && countInBeat > n
+                                ? 'bg-amber-500/25 border-amber-400/50 text-amber-200'
+                                : 'bg-black/40 border-white/[0.1] text-zinc-500'
+                          }`}
+                        >
+                          {n}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                      phase === 'repeat'
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                        : phase === 'countin'
+                          ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
+                          : phase === 'listen'
+                            ? 'bg-violet-500/20 border-violet-400/45 text-violet-200'
+                            : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
+                    }`}
+                  >
+                    {phase === 'repeat'
+                      ? '¡Canta!'
+                      : phase === 'countin'
+                        ? 'Cuenta 1-2-3'
+                        : phase === 'listen'
+                          ? 'Escucha'
+                          : 'Listo'}
+                  </div>
                 </div>
               </div>
 
-              {/* Teclado SVG interactivo */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
                   <span>Toca cualquier tecla para escuchar la nota de referencia</span>
@@ -923,7 +1045,6 @@ export function VocalGym() {
         </div>
       )}
 
-      {/* TAB 2: CALENTAMIENTO GUIADO */}
       {subTab === 'warmup' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className="lg:col-span-7 glass-panel rounded-2xl p-6 space-y-5">
@@ -993,7 +1114,7 @@ export function VocalGym() {
                 type="button"
                 onClick={() => {
                   setPatternId('five_note_scale')
-                  setSubTab('runs')
+                  switchSubTab('runs')
                 }}
                 className="ml-auto px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-xs text-emerald-200 cursor-pointer"
               >
@@ -1035,10 +1156,8 @@ export function VocalGym() {
         </div>
       )}
 
-      {/* TAB 3: RESPIRACIÓN "SSS" & RANGO */}
       {subTab === 'breath' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Cronómetro "sss" */}
           <div className="lg:col-span-6 glass-panel rounded-2xl p-6 space-y-5">
             <div>
               <h2 className="text-base font-semibold text-white">Control de respiración (&quot;sss&quot;)</h2>
@@ -1111,12 +1230,11 @@ export function VocalGym() {
             )}
           </div>
 
-          {/* Test de rango personal */}
           <div className="lg:col-span-6 glass-panel rounded-2xl p-6 space-y-5">
             <div>
               <h2 className="text-base font-semibold text-white">Define tu rango cómodo</h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Se guarda en este navegador (`localStorage`) y se aplica al botón <strong>Mi rango</strong> en la pestaña de Melismas.
+                Se guarda en este navegador (localStorage) y se aplica al botón <strong>Mi rango</strong> en la pestaña de Melismas.
               </p>
             </div>
 
