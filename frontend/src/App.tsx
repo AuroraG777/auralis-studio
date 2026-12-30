@@ -7,7 +7,7 @@ import { UploadPanel } from './components/UploadPanel'
 import { Mixer } from './components/Mixer'
 import { JobHistory } from './components/JobHistory'
 import { NotesPanel } from './components/NotesPanel'
-import { LogOut, Crown, Mic2, Layers, Video, Radio, Coins, ShieldCheck } from 'lucide-react'
+import { LogOut, Crown, Mic2, Layers, Video, Radio, Coins, ShieldCheck, Dumbbell } from 'lucide-react'
 import type { Session } from '@supabase/supabase-js'
 import type { AudioJob, AudioModule, UserProfile } from './types/audio'
 
@@ -16,6 +16,9 @@ const PricingModal = lazy(() =>
 )
 const AdminPanel = lazy(() =>
   import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+)
+const VocalGym = lazy(() =>
+  import('./components/VocalGym').then((m) => ({ default: m.VocalGym }))
 )
 
 const API_URL = import.meta.env.VITE_API_URL
@@ -33,7 +36,11 @@ export default function App() {
   const [jobs, setJobs] = useState<AudioJob[]>([])
   const [activeJob, setActiveJob] = useState<AudioJob | null>(null)
   const [activeModule, setActiveModule] = useState<AudioModule>('studio_stems')
-  const [activeView, setActiveView] = useState<'studio' | 'admin'>('studio')
+  const [activeView, setActiveView] = useState<'studio' | 'admin' | 'gym'>(() =>
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('gym') === '1'
+      ? 'gym'
+      : 'studio'
+  )
   const [uploading, setUploading] = useState(false)
   const [pricingOpen, setPricingOpen] = useState(false)
 
@@ -305,8 +312,21 @@ export default function App() {
             })}
           </nav>
 
-          {/* Créditos, Admin y Sesión */}
-          <div className="flex items-center gap-2">
+          {/* Gimnasio Vocal, Admin, Créditos y Sesión */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveView((v) => (v === 'gym' ? 'studio' : 'gym'))}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
+                activeView === 'gym'
+                  ? 'bg-violet-500/25 border-violet-400/55 text-white glow-violet'
+                  : 'bg-black/45 border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+              }`}
+            >
+              <Dumbbell className="w-3.5 h-3.5 text-violet-300" />
+              <span>Vocal Gym</span>
+            </button>
+
             {isAdmin && (
               <button
                 type="button"
@@ -360,7 +380,17 @@ export default function App() {
           </div>
         </header>
 
-        {activeView === 'admin' && isAdmin ? (
+        {activeView === 'gym' ? (
+          <Suspense
+            fallback={
+              <div className="glass-panel rounded-2xl p-10 text-center text-xs text-zinc-400">
+                Cargando Gimnasio Vocal...
+              </div>
+            }
+          >
+            <VocalGym />
+          </Suspense>
+        ) : activeView === 'admin' && isAdmin ? (
           <Suspense
             fallback={
               <div className="glass-panel rounded-2xl p-10 text-center text-xs text-zinc-400">
