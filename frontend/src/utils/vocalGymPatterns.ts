@@ -335,7 +335,7 @@ export function scheduleWarmNote(
 
   oscHarm.type = 'sine'
   oscHarm.frequency.setValueAtTime(freq * 2, startTime)
-  harmGain.gain.setValueAtTime(0.18, startTime)
+  harmGain.gain.setValueAtTime(0.06, startTime)
 
   filter.type = 'lowpass'
   filter.frequency.setValueAtTime(Math.min(4800, Math.max(950, freq * 5)), startTime)
@@ -344,7 +344,7 @@ export function scheduleWarmNote(
   env.gain.setValueAtTime(0.0001, startTime)
   env.gain.linearRampToValueAtTime(gainLevel, startTime + 0.015)
   env.gain.exponentialRampToValueAtTime(gainLevel * 0.65, startTime + Math.min(dur * 0.55, 0.2))
-  env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur + 0.06)
+  env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur + 0.025)
 
   oscMain.connect(filter)
   oscHarm.connect(harmGain)
@@ -354,8 +354,8 @@ export function scheduleWarmNote(
 
   oscMain.start(startTime)
   oscHarm.start(startTime)
-  oscMain.stop(startTime + dur + 0.08)
-  oscHarm.stop(startTime + dur + 0.08)
+  oscMain.stop(startTime + dur + 0.035)
+  oscHarm.stop(startTime + dur + 0.035)
 
   return [oscMain, oscHarm]
 }

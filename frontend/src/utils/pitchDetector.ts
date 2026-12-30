@@ -12,9 +12,9 @@ export interface PitchReading {
 
 const MIN_VOCAL_HZ = 65
 const MAX_VOCAL_HZ = 1200
-const MIN_RMS = 0.012
+const MIN_RMS = 0.015
 const YIN_THRESHOLD = 0.15
-const YIN_FALLBACK_THRESHOLD = 0.28
+const YIN_FALLBACK_THRESHOLD = 0.2
 
 export function detectPitchFromBuffer(
   buffer: ArrayLike<number>,
@@ -27,9 +27,11 @@ export function detectPitchFromBuffer(
   for (let i = 0; i < n; i++) mean += buffer[i]
   mean /= n
 
+  const centered = new Float32Array(n)
   let sumSq = 0
   for (let i = 0; i < n; i++) {
     const v = buffer[i] - mean
+    centered[i] = v
     sumSq += v * v
   }
   const rms = Math.sqrt(sumSq / n)
@@ -37,10 +39,9 @@ export function detectPitchFromBuffer(
 
   const minLag = Math.max(2, Math.floor(sampleRate / MAX_VOCAL_HZ))
   const maxLag = Math.min(Math.floor(n / 2) - 2, Math.ceil(sampleRate / MIN_VOCAL_HZ))
-  const windowSize = Math.min(1024, n - maxLag - 2)
+  const windowSize = Math.max(256, Math.min(Math.floor(sampleRate * 0.024), n - maxLag - 2))
   if (windowSize < 256 || maxLag <= minLag) return null
 
-  const diff = new Float32Array(maxLag + 1)
   const cmnd = new Float32Array(maxLag + 1)
   cmnd[0] = 1
 
@@ -48,12 +49,9 @@ export function detectPitchFromBuffer(
   for (let lag = 1; lag <= maxLag; lag++) {
     let acc = 0
     for (let i = 0; i < windowSize; i++) {
-      const a = buffer[i] - mean
-      const b = buffer[i + lag] - mean
-      const d = a - b
+      const d = centered[i] - centered[i + lag]
       acc += d * d
     }
-    diff[lag] = acc
     runningSum += acc
     cmnd[lag] = runningSum > 0 ? (acc * lag) / runningSum : 1
   }
@@ -82,6 +80,30 @@ export function detectPitchFromBuffer(
     }
     if (bestVal > YIN_FALLBACK_THRESHOLD) return null
   }
+
+  // Si YIN se enganchó en el 2do o 3er armónico (habitual en parlantes de laptop),
+  // revisar 2*lag y 3*lag: si el error ahí es claramente mucho menor, usar la fundamental real.
+  let candidateLag = bestLag
+  for (const mult of [2, 3]) {
+    const target = Math.round(bestLag * mult)
+    if (target > maxLag) break
+    const radius = Math.max(2, Math.round(target * 0.03))
+    const lo = Math.max(bestLag + 1, target - radius)
+    const hi = Math.min(maxLag, target + radius)
+    let localBest = target
+    let localMin = cmnd[target]
+    for (let lag = lo; lag <= hi; lag++) {
+      if (cmnd[lag] < localMin) {
+        localMin = cmnd[lag]
+        localBest = lag
+      }
+    }
+    if (localMin < cmnd[candidateLag] * 0.55 && localMin < 0.12) {
+      candidateLag = localBest
+    }
+  }
+  bestLag = candidateLag
+  bestVal = cmnd[bestLag]
 
   let refinedLag = bestLag
   if (bestLag > minLag && bestLag < maxLag) {
