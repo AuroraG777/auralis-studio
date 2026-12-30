@@ -11,6 +11,7 @@ import type { AudioJob } from "../types/audio"
 import { exportCustomMixWav, exportSingleStem, buildStemBlob, triggerDownload, downloadRemoteFile, type ExportFormat } from "../utils/audioExport"
 import { fetchWithStemCache, getStemCacheKey } from "../utils/stemCache"
 import type { StretchNode } from "signalsmith-stretch"
+import { getDrumSourceEntries, exportDrumKitZip, exportDawPackZip } from "../utils/producerTools"
 import { classifyStemBus, createLiveStretchNode } from "../utils/signalsmithEngine"
 const peaksCache = new Map<string, number[]>()
 let sharedDecodeCtx: AudioContext | null = null
@@ -818,6 +819,10 @@ export function Mixer({ job }: { job: AudioJob }) {
   const [metronomeOn, setMetronomeOn] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [zipping, setZipping] = useState(false)
+  const [extractingKit, setExtractingKit] = useState(false)
+  const [packingDaw, setPackingDaw] = useState(false)
+  const [producerProgress, setProducerProgress] = useState("")
+  const [kitToast, setKitToast] = useState<string | null>(null)
 
   const audioRefs = useRef<Record<string, HTMLAudioElement>>({})
   const nodesRef = useRef<Record<string, TrackAudioNode>>({})
@@ -1445,6 +1450,61 @@ export function Mixer({ job }: { job: AudioJob }) {
   }
 
   const newKey = transposeKey(job.detected_key, liveSemitones)
+  const drumSources = getDrumSourceEntries(stems)
+
+  const showKitToast = (msg: string) => {
+    setKitToast(msg)
+    window.setTimeout(() => setKitToast((curr) => (curr === msg ? null : curr)), 4500)
+  }
+
+  const handleDrumKitExport = async () => {
+    if (!drumSources.entries.length || extractingKit || packingDaw) return
+    setExtractingKit(true)
+    setProducerProgress("Analizando...")
+    try {
+      const kitPrefix = `${job.title.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_")}${job.detected_bpm ? `_${Math.round(job.detected_bpm)}BPM` : ""}`
+      const { totalHits, pieces } = await exportDrumKitZip({
+        stems,
+        prefix: kitPrefix,
+        bpm: job.detected_bpm,
+        musicalKey: job.detected_key,
+        onProgress: setProducerProgress,
+      })
+      showKitToast(`Drum Kit listo: ${totalHits} one-shots (${pieces.join(", ")}) + .sfz`)
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "No se pudo extraer el Drum Kit.")
+    } finally {
+      setExtractingKit(false)
+      setProducerProgress("")
+    }
+  }
+
+  const handleDawPackExport = async () => {
+    if (!stems.length || packingDaw || extractingKit) return
+    setPackingDaw(true)
+    setProducerProgress("Preparando...")
+    try {
+      await exportDawPackZip({
+        stems,
+        prefix: buildDawPrefix(),
+        midiUrl,
+        srtUrl,
+        bpm: job.detected_bpm,
+        originalKey: job.detected_key,
+        transposedKey: newKey,
+        liveSemitones,
+        liveTempo,
+        monoSubBass: true,
+        onProgress: setProducerProgress,
+      })
+      showKitToast("Pack DAW exportado (WAV desde 0:00, bajo mono <120 Hz + metadatos)")
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : "No se pudo generar el Pack DAW.")
+    } finally {
+      setPackingDaw(false)
+      setProducerProgress("")
+    }
+  }
   const progressRatio = duration > 0 ? Math.min(1, currentTime / duration) : 0
   const progressPct = progressRatio * 100
   const dawPrefix = buildDawPrefix()
@@ -1545,9 +1605,43 @@ export function Mixer({ job }: { job: AudioJob }) {
                 </button>
               </div>
             )}
+            {drumSources.entries.length > 0 && (
+              <button
+                type="button"
+                onClick={handleDrumKitExport}
+                disabled={extractingKit || packingDaw || exporting || zipping}
+                title={
+                  drumSources.isDrumSep
+                    ? "Extrae golpes limpios de cada pieza DrumSep en WAV (-0.3 dBFS) + archivo .sfz"
+                    : "Extrae one-shots de la pista drums en WAV (-0.3 dBFS) + archivo .sfz"
+                }
+                className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 disabled:opacity-50 text-amber-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              >
+                {extractingKit ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+                {extractingKit ? (producerProgress || "Extrayendo...") : "Drum Kit"}
+              </button>
+            )}
+            {stems.length > 0 && (
+              <button
+                type="button"
+                onClick={handleDawPackExport}
+                disabled={packingDaw || extractingKit || exporting || zipping}
+                title="Exporta todos los stems en WAV alineados desde 0:00 (BPM + tonalidad), bajo mono <120 Hz, .mid y .srt"
+                className="px-2.5 py-1.5 bg-fuchsia-500/15 hover:bg-fuchsia-500/25 border border-fuchsia-400/35 disabled:opacity-50 text-fuchsia-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              >
+                {packingDaw ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                {packingDaw ? (producerProgress || "Empaquetando...") : "Pack DAW"}
+              </button>
+            )}
           </div>
         )}
       </div>
+
+      {kitToast && (
+        <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
+          {kitToast}
+        </div>
+      )}
 
       {job.status === "completed" && stems.length > 0 && (
         <div className="glass-card rounded-xl px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-4 items-center">

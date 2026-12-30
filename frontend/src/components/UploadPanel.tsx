@@ -500,12 +500,7 @@ export function UploadPanel({
               onChange={setSplitDrums}
             />
 
-            <ToggleRow
-              label="Pista Show (L: Inst / R: Click)"
-              sub="Genera pista L/R + click.flac aparte (estéreo)"
-              checked={exportLrClick}
-              onChange={setExportLrClick}
-            />
+
             {exportLrClick && (
               <ToggleRow
                 label="Conteo previo (1 compás)"
