@@ -19,6 +19,7 @@ import {
   Volume2,
   VolumeX,
   SlidersHorizontal,
+  Scissors,
 } from 'lucide-react'
 import {
   VOCAL_PATTERNS,
@@ -37,8 +38,11 @@ import {
   type PlayDirection,
   type PlayMode,
   type Subdivision,
+  type VocalPattern,
 } from '../utils/vocalGymPatterns'
 import { startMicPitchMonitor, type PitchReading } from '../utils/pitchDetector'
+import { MelismaExtractorPanel } from './MelismaExtractorPanel'
+import type { SavedCustomRiff } from '../utils/melismaExtractor'
 
 interface SavedRange {
   low: number
@@ -69,6 +73,7 @@ interface NoteBucket {
 
 const RANGE_STORAGE_KEY = 'auralis_vocal_gym_range_v1'
 const BREATH_STORAGE_KEY = 'auralis_vocal_gym_breath_v1'
+const CUSTOM_RIFFS_STORAGE_KEY = 'auralis_vocal_gym_custom_riffs_v1'
 const HOLD_TO_LOCK_MS = 750
 const TUNE_TOLERANCE_CENTS = 45
 const LISTEN_NOTE_GAIN = 0.24
@@ -114,6 +119,29 @@ function loadBreathRecords(): BreathRecord[] {
   }
 }
 
+function loadCustomRiffs(): SavedCustomRiff[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_RIFFS_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.slice(0, 20) : []
+  } catch {
+    return []
+  }
+}
+
+function riffToVocalPattern(riff: SavedCustomRiff): VocalPattern {
+  return {
+    id: riff.id,
+    name: riff.name,
+    category: 'rnb',
+    difficulty: 'Intermedio',
+    description: `Tu riff${riff.sourceName ? ` · ${riff.sourceName}` : ''} (${riff.clarityPct}% claridad)`,
+    degrees: riff.degrees,
+    offsets: riff.offsets,
+  }
+}
+
 function formatTimer(sec: number): string {
   const s = Math.max(0, Math.floor(sec))
   const mm = Math.floor(s / 60)
@@ -124,8 +152,9 @@ function formatTimer(sec: number): string {
 export function VocalGym() {
   const initialUrl = useMemo(() => parseGymParams(), [])
   const [savedRange, setSavedRange] = useState<SavedRange | null>(() => loadSavedRange())
+  const [customRiffs, setCustomRiffs] = useState<SavedCustomRiff[]>(() => loadCustomRiffs())
 
-  const [subTab, setSubTab] = useState<'runs' | 'warmup' | 'breath'>('runs')
+  const [subTab, setSubTab] = useState<'runs' | 'extract' | 'warmup' | 'breath'>('runs')
   const [category, setCategory] = useState<PatternCategory>('all')
   const [patternId, setPatternId] = useState<string>(initialUrl.patternId || 'pent_menor_rnb')
   const [lowMidi, setLowMidi] = useState<number>(initialUrl.lowMidi ?? savedRange?.low ?? 57)
@@ -548,20 +577,73 @@ export function VocalGym() {
     }
   }, [clearScheduledTimers, killAudioSession, stopMic])
 
-  const switchSubTab = (next: 'runs' | 'warmup' | 'breath') => {
+  const switchSubTab = (next: 'runs' | 'extract' | 'warmup' | 'breath') => {
     if (next !== 'runs') stopSequence()
     if (next !== subTab && micActive) stopMic()
     setSubTab(next)
   }
 
+  const allPatterns = useMemo(
+    () => [...customRiffs.map(riffToVocalPattern), ...VOCAL_PATTERNS],
+    [customRiffs]
+  )
+
+  const handleUseExtractedRiff = useCallback(
+    (riff: SavedCustomRiff, keepOriginalKey: boolean) => {
+      setCustomRiffs((prev) => {
+        const exists = prev.some((r) => r.id === riff.id)
+        const next = exists ? prev : [riff, ...prev].slice(0, 20)
+        try {
+          localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
+        } catch {
+          // ignore
+        }
+        return next
+      })
+      setCategory('all')
+      setPatternId(riff.id)
+      setBpm(Math.max(50, Math.min(180, Math.round(riff.estimatedBpm / 2) * 2)))
+      setSubdivision('8n')
+      setMode('listen_repeat')
+      if (keepOriginalKey) {
+        const minN = Math.max(36, Math.min(...riff.notes))
+        const maxN = Math.min(84, Math.max(...riff.notes))
+        setLowMidi(minN)
+        setHighMidi(Math.max(minN + 1, maxN))
+        setDirection('up')
+      } else if (savedRange) {
+        setLowMidi(savedRange.low)
+        setHighMidi(savedRange.high)
+        setDirection('up_down')
+      }
+      stopSequence()
+      if (micActive) stopMic()
+      setSubTab('runs')
+    },
+    [savedRange, stopSequence, micActive, stopMic]
+  )
+
+  const handleDeleteCustomRiff = useCallback((riffId: string) => {
+    setCustomRiffs((prev) => {
+      const next = prev.filter((r) => r.id !== riffId)
+      try {
+        localStorage.setItem(CUSTOM_RIFFS_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // ignore
+      }
+      return next
+    })
+    setPatternId((curr) => (curr === riffId ? 'pent_menor_rnb' : curr))
+  }, [])
+
   const filteredPatterns = useMemo(() => {
-    if (category === 'all') return VOCAL_PATTERNS
-    return VOCAL_PATTERNS.filter((p) => p.category === category)
-  }, [category])
+    if (category === 'all') return allPatterns
+    return allPatterns.filter((p) => p.category === category)
+  }, [category, allPatterns])
 
   const selectedPattern = useMemo(
-    () => VOCAL_PATTERNS.find((p) => p.id === patternId) || VOCAL_PATTERNS[0],
-    [patternId]
+    () => allPatterns.find((p) => p.id === patternId) || VOCAL_PATTERNS[0],
+    [patternId, allPatterns]
   )
 
   const { phrases, warning: rangeWarning } = useMemo(
@@ -1031,6 +1113,18 @@ export function VocalGym() {
           >
             <Music className="w-3.5 h-3.5" />
             <span>Melismas & Runs</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => switchSubTab('extract')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              subTab === 'extract'
+                ? 'bg-violet-500/20 text-white border border-violet-400/45'
+                : 'text-zinc-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <Scissors className="w-3.5 h-3.5" />
+            <span>Extraer de Stem</span>
           </button>
           <button
             type="button"
@@ -1648,6 +1742,14 @@ export function VocalGym() {
             </div>
           </div>
         </div>
+      )}
+
+      {subTab === 'extract' && (
+        <MelismaExtractorPanel
+          customRiffs={customRiffs}
+          onUseRiff={handleUseExtractedRiff}
+          onDeleteRiff={handleDeleteCustomRiff}
+        />
       )}
 
       {subTab === 'warmup' && (
