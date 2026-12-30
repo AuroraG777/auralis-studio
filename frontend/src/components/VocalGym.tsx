@@ -191,11 +191,6 @@ export function VocalGym() {
     lastSeenMs: 0,
   })
   const smoothBufRef = useRef<{ midi: number; reading: PitchReading; atMs: number }[]>([])
-  const activeMidiMetaRef = useRef<{ current: number | null; prev: number | null; changedAt: number }>({
-    current: null,
-    prev: null,
-    changedAt: 0,
-  })
   const activeNoteSlotRef = useRef<{
     phraseIdx: number
     noteIdx: number
@@ -248,11 +243,6 @@ export function VocalGym() {
   }, [])
 
   const setTrackedActiveMidi = useCallback((next: number | null) => {
-    const now = performance.now()
-    const prevCurrent = activeMidiMetaRef.current.current
-    if (next !== prevCurrent) {
-      activeMidiMetaRef.current = { current: next, prev: prevCurrent, changedAt: now }
-    }
     setActiveMidi(next)
   }, [])
 
@@ -536,7 +526,6 @@ export function VocalGym() {
     playingRef.current = false
     clearScheduledTimers()
     killAudioSession()
-    activeMidiMetaRef.current = { current: null, prev: null, changedAt: 0 }
     activeNoteSlotRef.current = null
     setIsPlaying(false)
     setActiveMidi(null)
@@ -1000,25 +989,6 @@ export function VocalGym() {
     ? ((activeWarmup.durationSec - warmupLeft) / activeWarmup.durationSec) * 100
     : 0
 
-  // Evaluación binaria estricta solo en el turno de canto
-  const pitchFeedback = useMemo((): { label: string; className: string } | null => {
-    if (!micActive || !stableMic || activeMidi === null || phase !== 'repeat') {
-      return null
-    }
-    const rawDiff = Math.abs(Math.round((stableMic.midi - activeMidi) * 100))
-    if (rawDiff <= TUNE_TOLERANCE_CENTS) {
-      return { label: ' (Afinado)', className: ' text-emerald-300' }
-    }
-    const meta = activeMidiMetaRef.current
-    if (meta.prev !== null && meta.prev !== activeMidi && performance.now() - meta.changedAt <= 120) {
-      const prevDiff = Math.abs(Math.round((stableMic.midi - meta.prev) * 100))
-      if (prevDiff <= TUNE_TOLERANCE_CENTS) {
-        return null
-      }
-    }
-    return { label: ' (No afinado)', className: ' text-rose-300' }
-  }, [micActive, stableMic, activeMidi, phase])
-
   const showSungDot = micActive && phase !== 'listen' && phase !== 'countin'
   const sungMidi = showSungDot && stableMic ? stableMic.roundedMidi : null
   const tunerOffsetPct = micReading ? Math.max(4, Math.min(96, 50 + (micReading.cents / 50) * 46)) : 50
@@ -1438,10 +1408,9 @@ export function VocalGym() {
                     <div className="text-[11px] text-zinc-400 font-mono">
                       Vuelta {Math.min(activePhraseIdx + 1, phrases.length)} / {phrases.length}
                       {activeMidi !== null ? ` · Guía: ${midiToNote(activeMidi)}` : ''}
-                      {phase === 'listen' && micActive ? ' · Evaluación pausada mientras escuchas' : ''}
-                      {phase === 'repeat' && micActive && stableMic ? ` · Tu voz: ${stableMic.noteName}` : ''}
-                      {pitchFeedback && (
-                        <span className={pitchFeedback.className}>{pitchFeedback.label}</span>
+                      {phase === 'listen' && micActive ? ' · Mic en pausa' : ''}
+                      {phase === 'repeat' && micActive && (
+                        <span className=" text-sky-300"> · Escuchando...</span>
                       )}
                     </div>
                   </div>
