@@ -45,6 +45,7 @@ import {
 import { startMicPitchMonitor, type PitchReading } from '../utils/pitchDetector'
 import { BreathInsightsCard } from './BreathInsightsCard'
 import { RangeInsightsCard } from './RangeInsightsCard'
+import { ScaleRangeTest } from './ScaleRangeTest'
 import {
   RANGE_HISTORY_KEY,
   RANGE_PREFS_KEY,
@@ -2585,6 +2586,14 @@ export function VocalGym() {
                 Guardar rango ({midiToNote(lowMidi)}–{midiToNote(highMidi)})
               </button>
             </div>
+
+            <ScaleRangeTest
+              onApplyRange={(low, high) => {
+                persistRange(low, high)
+                setMicSavedMsg(`Rango por escalas guardado: ${midiToNote(low)}–${midiToNote(high)}`)
+                window.setTimeout(() => setMicSavedMsg(null), 4000)
+              }}
+            />
 
             <RangeInsightsCard
               lowMidi={lowMidi}
