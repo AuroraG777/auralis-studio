@@ -1,54 +1,75 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Play, Square, CheckCircle2, ArrowUp, ArrowDown, Mic, RotateCcw } from 'lucide-react'
-import { midiToFreq, midiToNote, scheduleClickTick, scheduleWarmNote } from '../utils/vocalGymPatterns'
+import { Play, Square, Mic, RotateCcw, CheckCircle2, Sparkles } from 'lucide-react'
+import { midiToFreq, midiToNote, scheduleWarmNote } from '../utils/vocalGymPatterns'
 import { startMicPitchMonitor } from '../utils/pitchDetector'
 
 interface ScaleRangeTestProps {
   onApplyRange: (low: number, high: number) => void
 }
 
-type TestDir = 'up' | 'down'
-type TestPhase = 'idle' | 'listen' | 'countin' | 'repeat' | 'done'
+type TestPhase = 'idle' | 'listen' | 'sing' | 'paused' | 'done'
+type Quality = 'comodo' | 'esfuerzo' | 'fuera'
 
-interface StepResult {
+interface SweepStep {
+  direction: 'down' | 'up'
   rootMidi: number
   lowNote: number
   highNote: number
   percent: number
-  passed: boolean
+  avgClarity: number
+  quality: Quality
 }
 
-const SCALE_OFFSETS = [0, 2, 4, 5, 7, 5, 4, 2, 0] // 5 notas sube y baja
+const SCALE_OFFSETS = [0, 2, 4, 5, 4, 2, 0] // 5 notas corta, más ágil para barrer todo el registro
 const START_NOTES = [55, 57, 59, 60, 62, 64] // G3, A3, B3, C4, D4, E4
-const TUNE_TOLERANCE_CENTS = 55
-const PASS_THRESHOLD_PCT = 60
+const TUNE_CENTS = 60
+const NOTE_HOLD_MS = 240 // cuánto tiempo estable debe escuchar cada nota para darla por cantada
+const NOTE_TIMEOUT_MS = 2400 // si no la canta en ~2.4s pasa a la siguiente
+
+function classifyStep(percent: number, avgClarity: number): Quality {
+  if (percent >= 70 && avgClarity >= 0.72) return 'comodo'
+  if (percent >= 45 && avgClarity >= 0.58) return 'esfuerzo'
+  return 'fuera'
+}
 
 export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
-  const [startRoot, setStartRoot] = useState<number>(57) // A3
-  const [direction, setDirection] = useState<TestDir>('up')
+  const [startRoot, setStartRoot] = useState<number>(60) // C4 en el medio
   const [running, setRunning] = useState(false)
   const [phase, setPhase] = useState<TestPhase>('idle')
-  const [currentRoot, setCurrentRoot] = useState<number | null>(null)
+  const [direction, setDirection] = useState<'down' | 'up'>('down')
+  const [currentRoot, setCurrentRoot] = useState<number>(60)
+  const [currentNoteIdx, setCurrentNoteIdx] = useState<number>(0)
   const [activeMidi, setActiveMidi] = useState<number | null>(null)
-  const [countInBeat, setCountInBeat] = useState<number | null>(null)
+  const [statusMsg, setStatusMsg] = useState<string>('Pulsa "Iniciar test guiado": bajará desde el medio y luego subirá solo.')
   const [micError, setMicError] = useState<string | null>(null)
+  const [heardNote, setHeardNote] = useState<string | null>(null)
 
-  const [upResults, setUpResults] = useState<StepResult[]>([])
-  const [downResults, setDownResults] = useState<StepResult[]>([])
-  const [comfortHigh, setComfortHigh] = useState<number | null>(null)
-  const [comfortLow, setComfortLow] = useState<number | null>(null)
-  const [extremeHigh, setExtremeHigh] = useState<number | null>(null)
-  const [extremeLow, setExtremeLow] = useState<number | null>(null)
-  const [lastFeedback, setLastFeedback] = useState<string | null>(null)
+  const [steps, setSteps] = useState<SweepStep[]>([])
+  const [summary, setSummary] = useState<{
+    totalLow: number
+    totalHigh: number
+    comfortLow: number
+    comfortHigh: number
+  } | null>(null)
 
   const audioCtxRef = useRef<AudioContext | null>(null)
   const micCleanupRef = useRef<(() => void) | null>(null)
   const timersRef = useRef<number[]>([])
   const runIdRef = useRef(0)
-  const activeSlotRef = useRef<{ noteIdx: number; targetMidi: number } | null>(null)
-  const bucketsRef = useRef<{ hits: number; total: number }[]>([])
-  const phaseRef = useRef<TestPhase>('idle')
   const failStreakRef = useRef(0)
+  const phaseRef = useRef<TestPhase>('idle')
+  const stepsRef = useRef<SweepStep[]>([])
+
+  // Estado de escucha activa de la nota actual
+  const waitStateRef = useRef<{
+    targetMidi: number
+    holdMs: number
+    lastTickMs: number
+    hit: boolean
+    clarities: number[]
+    resolved: boolean
+    onDone: (hit: boolean, clarity: number) => void
+  } | null>(null)
 
   const setTrackedPhase = (p: TestPhase) => {
     phaseRef.current = p
@@ -63,7 +84,7 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
   const stopAll = useCallback(() => {
     runIdRef.current += 1
     clearTimers()
-    activeSlotRef.current = null
+    waitStateRef.current = null
     if (micCleanupRef.current) {
       micCleanupRef.current()
       micCleanupRef.current = null
@@ -74,7 +95,7 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
     }
     setRunning(false)
     setActiveMidi(null)
-    setCountInBeat(null)
+    setHeardNote(null)
     setTrackedPhase('idle')
   }, [clearTimers])
 
@@ -95,27 +116,58 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
     return audioCtxRef.current
   }
 
-  const runStep = useCallback(
-    (root: number, dir: TestDir, myRunId: number) => {
+  const finishTest = useCallback(
+    (collected: SweepStep[]) => {
+      stopAll()
+      setTrackedPhase('done')
+
+      const reached = collected.filter((s) => s.quality !== 'fuera')
+      const comfortable = collected.filter((s) => s.quality === 'comodo')
+
+      if (!reached.length) {
+        setStatusMsg('No se alcanzó a detectar un rango claro. Prueba en un lugar más silencioso o más cerca del mic.')
+        return
+      }
+
+      const totalLow = Math.min(...reached.map((s) => s.lowNote))
+      const totalHigh = Math.max(...reached.map((s) => s.highNote))
+      const comfortLow = comfortable.length ? Math.min(...comfortable.map((s) => s.lowNote)) : totalLow
+      const comfortHigh = comfortable.length ? Math.max(...comfortable.map((s) => s.highNote)) : totalHigh
+
+      setSummary({ totalLow, totalHigh, comfortLow, comfortHigh })
+      setStatusMsg(
+        `Listo: rango total ${midiToNote(totalLow)}–${midiToNote(totalHigh)} · zona cómoda ${midiToNote(comfortLow)}–${midiToNote(comfortHigh)}. Guardado en tu perfil.`
+      )
+      onApplyRange(totalLow, totalHigh)
+    },
+    [stopAll, onApplyRange]
+  )
+
+  const runPhrase = useCallback(
+    (root: number, dir: 'down' | 'up', myRunId: number) => {
       if (runIdRef.current !== myRunId) return
       const ctx = ensureCtx()
       const notes = SCALE_OFFSETS.map((o) => root + o)
-      const stepSec = 0.28 // ~107 BPM corcheas
-      const beatSec = 0.56
       const lowNote = Math.min(...notes)
       const highNote = Math.max(...notes)
 
+      setDirection(dir)
       setCurrentRoot(root)
+      setCurrentNoteIdx(0)
       setTrackedPhase('listen')
-      setCountInBeat(null)
-      bucketsRef.current = notes.map(() => ({ hits: 0, total: 0 }))
+      setStatusMsg(
+        dir === 'down'
+          ? `Bajando · Escucha la frase en ${midiToNote(root)}...`
+          : `Subiendo · Escucha la frase en ${midiToNote(root)}...`
+      )
 
+      // 1) Tocar la frase guía completa primero
+      const stepSec = 0.27
       let offset = 0.08
       const baseTime = ctx.currentTime
-
       notes.forEach((midi, idx) => {
         const isLast = idx === notes.length - 1
-        const dur = isLast ? stepSec * 1.7 : stepSec * 0.85
+        const dur = isLast ? stepSec * 1.5 : stepSec * 0.85
         scheduleWarmNote(ctx, ctx.destination, midiToFreq(midi), baseTime + offset, dur, 0.22)
         timersRef.current.push(
           window.setTimeout(() => {
@@ -123,129 +175,133 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
             setActiveMidi(midi)
           }, Math.round(offset * 1000))
         )
-        offset += isLast ? stepSec * 1.9 : stepSec
+        offset += isLast ? stepSec * 1.65 : stepSec
       })
 
       timersRef.current.push(
         window.setTimeout(() => {
           if (runIdRef.current !== myRunId) return
           setActiveMidi(null)
-        }, Math.round(offset * 1000))
-      )
-
-      const countInStart = offset + 0.15
-      for (let b = 1; b <= 3; b++) {
-        const t = countInStart + (b - 1) * beatSec
-        scheduleClickTick(ctx, ctx.destination, baseTime + t, b === 1, { freq: 880, gain: 0.15 })
-        timersRef.current.push(
-          window.setTimeout(() => {
-            if (runIdRef.current !== myRunId) return
-            setTrackedPhase('countin')
-            setCountInBeat(b)
-          }, Math.round(t * 1000))
-        )
-      }
-
-      const repeatStart = countInStart + 3 * beatSec
-      scheduleClickTick(ctx, ctx.destination, baseTime + repeatStart, true, { freq: 1180, gain: 0.18 })
-
-      timersRef.current.push(
-        window.setTimeout(() => {
-          if (runIdRef.current !== myRunId) return
-          setTrackedPhase('repeat')
-          setCountInBeat(null)
-        }, Math.round(repeatStart * 1000))
-      )
-
-      let repCursor = repeatStart
-      notes.forEach((midi, idx) => {
-        const isLast = idx === notes.length - 1
-        const dur = isLast ? stepSec * 1.7 : stepSec * 0.85
-        // Guía suave al 18% durante el turno de canto
-        scheduleWarmNote(ctx, ctx.destination, midiToFreq(midi), baseTime + repCursor, dur, 0.04)
-        timersRef.current.push(
-          window.setTimeout(() => {
-            if (runIdRef.current !== myRunId) return
-            setActiveMidi(midi)
-            activeSlotRef.current = { noteIdx: idx, targetMidi: midi }
-          }, Math.round(repCursor * 1000))
-        )
-        repCursor += isLast ? stepSec * 1.9 : stepSec
-      })
-
-      timersRef.current.push(
-        window.setTimeout(() => {
-          if (runIdRef.current !== myRunId) return
-          activeSlotRef.current = null
-          setActiveMidi(null)
-
-          const hitsCount = bucketsRef.current.filter((b) =>
-            b.total <= 2 ? b.hits >= 1 : b.hits / b.total >= 0.45
-          ).length
-          const pct = Math.round((hitsCount / notes.length) * 100)
-          const passed = pct >= PASS_THRESHOLD_PCT
-          const result: StepResult = { rootMidi: root, lowNote, highNote, percent: pct, passed }
-
-          if (dir === 'up') {
-            setUpResults((prev) => [...prev, result])
-            if (passed) {
-              failStreakRef.current = 0
-              setExtremeHigh((prev) => (prev === null || highNote > prev ? highNote : prev))
-              setLastFeedback(`Escala en ${midiToNote(root)} lograda (${pct}%) — subiendo...`)
-            } else {
-              failStreakRef.current += 1
-              setLastFeedback(`Escala en ${midiToNote(root)}: ${pct}% (no alcanzada)`)
-            }
-          } else {
-            setDownResults((prev) => [...prev, result])
-            if (passed) {
-              failStreakRef.current = 0
-              setExtremeLow((prev) => (prev === null || lowNote < prev ? lowNote : prev))
-              setLastFeedback(`Escala en ${midiToNote(root)} lograda (${pct}%) — bajando...`)
-            } else {
-              failStreakRef.current += 1
-              setLastFeedback(`Escala en ${midiToNote(root)}: ${pct}% (no alcanzada)`)
-            }
-          }
-
-          const nextRoot = dir === 'up' ? root + 1 : root - 1
-          const outOfBounds = dir === 'up' ? nextRoot + 7 > 84 : nextRoot < 36
-          if (failStreakRef.current >= 2 || outOfBounds) {
-            stopAll()
-            setTrackedPhase('done')
-            setLastFeedback(
-              dir === 'up'
-                ? 'Barrido agudo finalizado (2 intentos sin alcanzar o límite del teclado).'
-                : 'Barrido grave finalizado (2 intentos sin alcanzar o límite del teclado).'
-            )
-            return
-          }
-
-          timersRef.current.push(
-            window.setTimeout(() => {
-              runStep(nextRoot, dir, myRunId)
-            }, 650)
+          setTrackedPhase('sing')
+          setStatusMsg(
+            dir === 'down'
+              ? `¡Canta en ${midiToNote(root)}! El programa avanza apenas escucha cada nota.`
+              : `¡Canta en ${midiToNote(root)}! El programa avanza apenas escucha cada nota.`
           )
-        }, Math.round((repCursor + 0.15) * 1000))
+
+          // 2) Escuchar nota por nota esperando la voz
+          let hits = 0
+          const noteClarities: number[] = []
+
+          const listenNext = (idx: number) => {
+            if (runIdRef.current !== myRunId) return
+            if (idx >= notes.length) {
+              waitStateRef.current = null
+              const percent = Math.round((hits / notes.length) * 100)
+              const avgClarity = noteClarities.length
+                ? noteClarities.reduce((a, b) => a + b, 0) / noteClarities.length
+                : 0
+              const quality = classifyStep(percent, avgClarity)
+
+              const step: SweepStep = {
+                direction: dir,
+                rootMidi: root,
+                lowNote,
+                highNote,
+                percent,
+                avgClarity,
+                quality,
+              }
+              stepsRef.current = [...stepsRef.current, step]
+              setSteps(stepsRef.current)
+
+              if (quality === 'fuera') {
+                failStreakRef.current += 1
+              } else {
+                failStreakRef.current = 0
+              }
+
+              const nextRoot = dir === 'down' ? root - 1 : root + 1
+              const hitLimit = dir === 'down' ? nextRoot < 36 : nextRoot + 5 > 84
+              const shouldStopDir = failStreakRef.current >= 2 || hitLimit
+
+              if (shouldStopDir && dir === 'down') {
+                failStreakRef.current = 0
+                setStatusMsg('Límite grave detectado. Volviendo al medio para subir...')
+                timersRef.current.push(
+                  window.setTimeout(() => {
+                    runPhrase(startRoot + 1, 'up', myRunId)
+                  }, 1100)
+                )
+                return
+              }
+
+              if (shouldStopDir && dir === 'up') {
+                finishTest(stepsRef.current)
+                return
+              }
+
+              timersRef.current.push(
+                window.setTimeout(() => {
+                  runPhrase(nextRoot, dir, myRunId)
+                }, 550)
+              )
+              return
+            }
+
+            const targetMidi = notes[idx]
+            setCurrentNoteIdx(idx)
+            setActiveMidi(targetMidi)
+            // Pequeña referencia suave para no perder la nota
+            scheduleWarmNote(ctx, ctx.destination, midiToFreq(targetMidi), ctx.currentTime + 0.02, 0.28, 0.06)
+
+            let resolved = false
+            const resolveNote = (wasHit: boolean, clarity: number) => {
+              if (resolved || runIdRef.current !== myRunId) return
+              resolved = true
+              waitStateRef.current = null
+              if (wasHit) hits += 1
+              if (clarity > 0) noteClarities.push(clarity)
+              timersRef.current.push(window.setTimeout(() => listenNext(idx + 1), 90))
+            }
+
+            waitStateRef.current = {
+              targetMidi,
+              holdMs: 0,
+              lastTickMs: performance.now(),
+              hit: false,
+              clarities: [],
+              resolved: false,
+              onDone: resolveNote,
+            }
+
+            timersRef.current.push(
+              window.setTimeout(() => {
+                if (!resolved) {
+                  const st = waitStateRef.current
+                  const avgC = st && st.clarities.length
+                    ? st.clarities.reduce((a, b) => a + b, 0) / st.clarities.length
+                    : 0
+                  resolveNote(false, avgC)
+                }
+              }, NOTE_TIMEOUT_MS)
+            )
+          }
+
+          listenNext(0)
+        }, Math.round((offset + 0.2) * 1000))
       )
     },
-    [stopAll]
+    [startRoot, finishTest]
   )
 
-  const startSweep = async (dir: TestDir) => {
+  const startTest = async () => {
     stopAll()
     setMicError(null)
-    setDirection(dir)
+    setSteps([])
+    setSummary(null)
+    stepsRef.current = []
     failStreakRef.current = 0
-    if (dir === 'up') {
-      setUpResults([])
-      setComfortHigh(null)
-      setExtremeHigh(null)
-    } else {
-      setDownResults([])
-      setComfortLow(null)
-      setExtremeLow(null)
-    }
 
     const myRunId = runIdRef.current
     const cleanup = await startMicPitchMonitor({
@@ -255,13 +311,28 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
         stopAll()
       },
       onPitch: (reading) => {
-        const slot = activeSlotRef.current
-        if (phaseRef.current !== 'repeat' || !slot || !reading || reading.clarity < 0.65) return
-        const bucket = bucketsRef.current[slot.noteIdx]
-        if (!bucket) return
-        bucket.total += 1
-        if (Math.abs((reading.midi - slot.targetMidi) * 100) <= TUNE_TOLERANCE_CENTS) {
-          bucket.hits += 1
+        if (reading && reading.clarity >= 0.6) {
+          setHeardNote(reading.noteName)
+        }
+        const st = waitStateRef.current
+        if (!st || st.resolved || phaseRef.current !== 'sing') return
+
+        const now = performance.now()
+        const dt = Math.min(180, Math.max(0, now - st.lastTickMs))
+        st.lastTickMs = now
+
+        if (!reading || reading.clarity < 0.6) return
+        const diffCents = Math.abs((reading.midi - st.targetMidi) * 100)
+        if (diffCents <= TUNE_CENTS) {
+          st.clarities.push(reading.clarity)
+          st.holdMs += dt
+          if (st.holdMs >= NOTE_HOLD_MS) {
+            const avgC = st.clarities.reduce((a, b) => a + b, 0) / st.clarities.length
+            st.resolved = true
+            st.onDone(true, avgC)
+          }
+        } else {
+          st.holdMs = Math.max(0, st.holdMs - dt * 0.4)
         }
       },
     })
@@ -272,42 +343,24 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
     }
     micCleanupRef.current = cleanup
     setRunning(true)
-    setLastFeedback(
-      dir === 'up' ? 'Iniciando barrido hacia agudos...' : 'Iniciando barrido hacia graves...'
-    )
-    runStep(startRoot, dir, myRunId)
+    runPhrase(startRoot, 'down', myRunId)
   }
-
-  const markComfortableLimit = () => {
-    if (currentRoot === null) return
-    if (direction === 'up') {
-      setComfortHigh(currentRoot + 7)
-      setLastFeedback(`Límite cómodo agudo marcado en ${midiToNote(currentRoot + 7)}. Puedes seguir o detener.`)
-    } else {
-      setComfortLow(currentRoot)
-      setLastFeedback(`Límite cómodo grave marcado en ${midiToNote(currentRoot)}. Puedes seguir o detener.`)
-    }
-  }
-
-  const finalLow = extremeLow ?? comfortLow
-  const finalHigh = extremeHigh ?? comfortHigh
-  const canApply = finalLow !== null && finalHigh !== null && finalHigh > finalLow
 
   return (
     <div className="glass-card rounded-xl p-4 space-y-3 border border-violet-400/25">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-xs font-semibold text-white flex items-center gap-1.5">
-            <Mic className="w-3.5 h-3.5 text-violet-300" />
-            Test de rango por escalas (5 notas)
+            <Sparkles className="w-3.5 h-3.5 text-violet-300" />
+            Test guiado de rango real (automático)
           </h3>
           <p className="text-[11px] text-zinc-400 mt-0.5">
-            Canta la escala subiendo o bajando 1 semitono por vuelta para medir tu registro real con apoyo.
+            Parte en el medio, baja hasta tu grave y luego sube hasta tu agudo. Avanza cuando te escucha cantar cada nota.
           </p>
         </div>
 
         <div className="flex items-center gap-1.5 text-[11px]">
-          <span className="text-zinc-400">Partir en:</span>
+          <span className="text-zinc-400">Medio:</span>
           <select
             disabled={running}
             value={startRoot}
@@ -331,121 +384,101 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
 
       <div className="flex flex-wrap items-center gap-2">
         {!running ? (
-          <>
-            <button
-              type="button"
-              onClick={() => void startSweep('up')}
-              className="px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <ArrowUp className="w-3.5 h-3.5" />
-              <span>Barrido agudos</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void startSweep('down')}
-              className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <ArrowDown className="w-3.5 h-3.5" />
-              <span>Barrido graves</span>
-            </button>
-            {(upResults.length > 0 || downResults.length > 0) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setUpResults([])
-                  setDownResults([])
-                  setComfortHigh(null)
-                  setComfortLow(null)
-                  setExtremeHigh(null)
-                  setExtremeLow(null)
-                  setLastFeedback(null)
-                }}
-                className="px-2.5 py-2 rounded-lg bg-black/40 hover:bg-white/[0.06] border border-white/[0.1] text-[11px] text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" /> Reiniciar
-              </button>
-            )}
-          </>
+          <button
+            type="button"
+            onClick={() => void startTest()}
+            className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium flex items-center gap-1.5 glow-violet transition cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>{steps.length > 0 ? 'Repetir test guiado' : 'Iniciar test guiado'}</span>
+          </button>
         ) : (
-          <>
-            <button
-              type="button"
-              onClick={markComfortableLimit}
-              className="px-3 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 text-xs font-medium cursor-pointer"
-            >
-              Aquí ya me cuesta (cómodo)
-            </button>
-            <button
-              type="button"
-              onClick={stopAll}
-              className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-            >
-              <Square className="w-3 h-3" />
-              <span>Detener</span>
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={() => finishTest(stepsRef.current)}
+            className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+          >
+            <Square className="w-3 h-3" />
+            <span>Terminar y calcular</span>
+          </button>
+        )}
+
+        {!running && steps.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setSteps([])
+              setSummary(null)
+              setStatusMsg('Pulsa "Iniciar test guiado": bajará desde el medio y luego subirá solo.')
+            }}
+            className="px-2.5 py-2 rounded-lg bg-black/40 hover:bg-white/[0.06] border border-white/[0.1] text-[11px] text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" /> Limpiar
+          </button>
         )}
       </div>
 
-      {running && (
-        <div className="rounded-lg bg-black/45 border border-white/[0.08] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2">
-            <Play className="w-3.5 h-3.5 text-emerald-300" />
-            <span className="font-mono text-white">
-              {currentRoot !== null ? `${midiToNote(currentRoot)}–${midiToNote(currentRoot + 7)}` : '—'}
-            </span>
-            <span className="text-zinc-400">
-              {phase === 'listen'
-                ? 'Escucha la escala...'
-                : phase === 'countin' && countInBeat !== null
-                  ? `Cuenta: ${countInBeat} de 3...`
-                  : phase === 'repeat'
-                    ? '¡Canta! (Escuchando...)'
-                    : ''}
-            </span>
+      <div className="rounded-lg bg-black/45 border border-white/[0.08] px-3 py-2.5 space-y-1.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-zinc-200">
+            <Mic className={`w-3.5 h-3.5 ${phase === 'sing' ? 'text-emerald-300 animate-pulse' : 'text-zinc-500'}`} />
+            <span>{statusMsg}</span>
           </div>
-          {activeMidi !== null && (
+          {running && activeMidi !== null && (
             <span className="px-2 py-0.5 rounded bg-violet-500/20 text-violet-200 font-mono text-[11px]">
-              Guía: {midiToNote(activeMidi)}
+              {direction === 'down' ? '↓' : '↑'} {midiToNote(activeMidi)}
             </span>
           )}
         </div>
-      )}
-
-      {lastFeedback && (
-        <div className="text-[11px] text-zinc-300 font-mono">{lastFeedback}</div>
-      )}
-
-      {(extremeLow !== null || extremeHigh !== null || comfortLow !== null || comfortHigh !== null) && (
-        <div className="grid grid-cols-2 gap-2 text-[11px]">
-          <div className="rounded-lg bg-black/35 border border-white/[0.07] p-2.5">
-            <div className="text-zinc-400">Grave logrado</div>
-            <div className="font-mono text-white text-sm mt-0.5">
-              {extremeLow !== null ? midiToNote(extremeLow) : '—'}
-              {comfortLow !== null ? ` (cómodo ${midiToNote(comfortLow)})` : ''}
-            </div>
+        {running && phase === 'sing' && (
+          <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+            <span>
+              Nota {currentNoteIdx + 1} de {SCALE_OFFSETS.length} en {midiToNote(currentRoot)}
+            </span>
+            <span>{heardNote ? `Escuchando: ${heardNote}` : 'Escuchando tu voz...'}</span>
           </div>
-          <div className="rounded-lg bg-black/35 border border-white/[0.07] p-2.5">
-            <div className="text-zinc-400">Agudo logrado</div>
-            <div className="font-mono text-white text-sm mt-0.5">
-              {extremeHigh !== null ? midiToNote(extremeHigh) : '—'}
-              {comfortHigh !== null ? ` (cómodo ${midiToNote(comfortHigh)})` : ''}
-            </div>
+        )}
+      </div>
+
+      {steps.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[10px] uppercase tracking-wider text-zinc-400">Mapa detectado</div>
+          <div className="flex flex-wrap gap-1.5">
+            {steps.map((s, idx) => {
+              const cls =
+                s.quality === 'comodo'
+                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                  : s.quality === 'esfuerzo'
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                    : 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+              const label =
+                s.quality === 'comodo' ? 'Cómodo' : s.quality === 'esfuerzo' ? 'Esfuerzo' : 'No'
+              return (
+                <span
+                  key={`${s.direction}-${s.rootMidi}-${idx}`}
+                  className={`px-2 py-0.5 rounded-md border font-mono text-[10px] ${cls}`}
+                  title={`${s.direction === 'down' ? 'Bajando' : 'Subiendo'} · ${s.percent}%`}
+                >
+                  {s.direction === 'down' ? '↓' : '↑'} {midiToNote(s.rootMidi)} · {label}
+                </span>
+              )
+            })}
           </div>
         </div>
       )}
 
-      {canApply && !running && (
-        <button
-          type="button"
-          onClick={() => onApplyRange(finalLow, finalHigh)}
-          className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
-          <CheckCircle2 className="w-3.5 h-3.5" />
-          <span>
-            Aplicar y guardar rango ({midiToNote(finalLow)}–{midiToNote(finalHigh)})
-          </span>
-        </button>
+      {summary && (
+        <div className="rounded-lg bg-emerald-500/10 border border-emerald-400/35 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-emerald-200">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>
+              Total: <strong className="font-mono text-white">{midiToNote(summary.totalLow)}–{midiToNote(summary.totalHigh)}</strong>
+              {' · '}
+              Cómodo: <strong className="font-mono text-emerald-300">{midiToNote(summary.comfortLow)}–{midiToNote(summary.comfortHigh)}</strong>
+            </span>
+          </div>
+          <span className="text-[10px] text-emerald-200/80">Guardado en tu rango</span>
+        </div>
       )}
     </div>
   )
