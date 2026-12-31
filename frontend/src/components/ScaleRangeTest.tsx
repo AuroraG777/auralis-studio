@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play, Square, Mic, RotateCcw, CheckCircle2, Sparkles } from 'lucide-react'
 import { midiToFreq, midiToNote, scheduleWarmNote } from '../utils/vocalGymPatterns'
 import { startMicPitchMonitor } from '../utils/pitchDetector'
@@ -7,7 +7,7 @@ interface ScaleRangeTestProps {
   onApplyRange: (low: number, high: number) => void
 }
 
-type TestPhase = 'idle' | 'listen' | 'sing' | 'paused' | 'done'
+type TestPhase = 'idle' | 'listen' | 'sing' | 'done'
 type Quality = 'comodo' | 'esfuerzo' | 'fuera'
 
 interface SweepStep {
@@ -20,11 +20,12 @@ interface SweepStep {
   quality: Quality
 }
 
-const SCALE_OFFSETS = [0, 2, 4, 5, 4, 2, 0] // 5 notas corta, más ágil para barrer todo el registro
+const SCALE_OFFSETS = [0, 2, 4, 5, 4, 2, 0]
 const START_NOTES = [55, 57, 59, 60, 62, 64] // G3, A3, B3, C4, D4, E4
+const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11])
 const TUNE_CENTS = 60
-const NOTE_HOLD_MS = 240 // cuánto tiempo estable debe escuchar cada nota para darla por cantada
-const NOTE_TIMEOUT_MS = 2400 // si no la canta en ~2.4s pasa a la siguiente
+const NOTE_HOLD_MS = 240
+const NOTE_TIMEOUT_MS = 2400
 
 function classifyStep(percent: number, avgClarity: number): Quality {
   if (percent >= 70 && avgClarity >= 0.72) return 'comodo'
@@ -33,16 +34,19 @@ function classifyStep(percent: number, avgClarity: number): Quality {
 }
 
 export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
-  const [startRoot, setStartRoot] = useState<number>(60) // C4 en el medio
+  const [startRoot, setStartRoot] = useState<number>(60) // C4
   const [running, setRunning] = useState(false)
   const [phase, setPhase] = useState<TestPhase>('idle')
   const [direction, setDirection] = useState<'down' | 'up'>('down')
   const [currentRoot, setCurrentRoot] = useState<number>(60)
   const [currentNoteIdx, setCurrentNoteIdx] = useState<number>(0)
   const [activeMidi, setActiveMidi] = useState<number | null>(null)
-  const [statusMsg, setStatusMsg] = useState<string>('Pulsa "Iniciar test guiado": bajará desde el medio y luego subirá solo.')
-  const [micError, setMicError] = useState<string | null>(null)
+  const [sungMidi, setSungMidi] = useState<number | null>(null)
   const [heardNote, setHeardNote] = useState<string | null>(null)
+  const [statusMsg, setStatusMsg] = useState<string>(
+    'Pulsa "Iniciar test guiado": el piano baja desde el medio y luego sube escuchando cada nota.'
+  )
+  const [micError, setMicError] = useState<string | null>(null)
 
   const [steps, setSteps] = useState<SweepStep[]>([])
   const [summary, setSummary] = useState<{
@@ -59,17 +63,49 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
   const failStreakRef = useRef(0)
   const phaseRef = useRef<TestPhase>('idle')
   const stepsRef = useRef<SweepStep[]>([])
+  const smoothBufRef = useRef<{ midi: number; atMs: number }[]>([])
 
-  // Estado de escucha activa de la nota actual
   const waitStateRef = useRef<{
     targetMidi: number
     holdMs: number
     lastTickMs: number
-    hit: boolean
     clarities: number[]
     resolved: boolean
     onDone: (hit: boolean, clarity: number) => void
   } | null>(null)
+
+  const pianoLayout = useMemo(() => {
+    const startMidi = 36 // C2
+    const endMidi = 84 // C6
+    const WHITE_W = 28
+    const WHITE_H = 108
+    const BLACK_W = 18
+    const BLACK_H = 66
+
+    const whiteKeys: { midi: number; x: number }[] = []
+    const blackKeys: { midi: number; x: number }[] = []
+    let wCount = 0
+
+    for (let m = startMidi; m <= endMidi; m++) {
+      if (WHITE_SEMITONES.has(m % 12)) {
+        whiteKeys.push({ midi: m, x: wCount * WHITE_W })
+        wCount++
+      } else {
+        const prevWhiteX = Math.max(0, (wCount - 1) * WHITE_W)
+        blackKeys.push({ midi: m, x: prevWhiteX + WHITE_W - BLACK_W / 2 })
+      }
+    }
+
+    return {
+      whiteKeys,
+      blackKeys,
+      totalWidth: wCount * WHITE_W,
+      WHITE_W,
+      WHITE_H,
+      BLACK_W,
+      BLACK_H,
+    }
+  }, [])
 
   const setTrackedPhase = (p: TestPhase) => {
     phaseRef.current = p
@@ -85,6 +121,7 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
     runIdRef.current += 1
     clearTimers()
     waitStateRef.current = null
+    smoothBufRef.current = []
     if (micCleanupRef.current) {
       micCleanupRef.current()
       micCleanupRef.current = null
@@ -95,6 +132,7 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
     }
     setRunning(false)
     setActiveMidi(null)
+    setSungMidi(null)
     setHeardNote(null)
     setTrackedPhase('idle')
   }, [clearTimers])
@@ -116,6 +154,17 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
     return audioCtxRef.current
   }
 
+  const auditionNote = (midi: number) => {
+    const ctx = ensureCtx()
+    scheduleWarmNote(ctx, ctx.destination, midiToFreq(midi), ctx.currentTime + 0.01, 0.45, 0.2)
+    if (!running) {
+      setActiveMidi(midi)
+      window.setTimeout(() => {
+        setActiveMidi((curr) => (curr === midi ? null : curr))
+      }, 320)
+    }
+  }
+
   const finishTest = useCallback(
     (collected: SweepStep[]) => {
       stopAll()
@@ -125,18 +174,24 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
       const comfortable = collected.filter((s) => s.quality === 'comodo')
 
       if (!reached.length) {
-        setStatusMsg('No se alcanzó a detectar un rango claro. Prueba en un lugar más silencioso o más cerca del mic.')
+        setStatusMsg(
+          'No se alcanzó a detectar un rango claro. Prueba en un lugar más silencioso o más cerca del mic.'
+        )
         return
       }
 
       const totalLow = Math.min(...reached.map((s) => s.lowNote))
       const totalHigh = Math.max(...reached.map((s) => s.highNote))
-      const comfortLow = comfortable.length ? Math.min(...comfortable.map((s) => s.lowNote)) : totalLow
-      const comfortHigh = comfortable.length ? Math.max(...comfortable.map((s) => s.highNote)) : totalHigh
+      const comfortLow = comfortable.length
+        ? Math.min(...comfortable.map((s) => s.lowNote))
+        : totalLow
+      const comfortHigh = comfortable.length
+        ? Math.max(...comfortable.map((s) => s.highNote))
+        : totalHigh
 
       setSummary({ totalLow, totalHigh, comfortLow, comfortHigh })
       setStatusMsg(
-        `Listo: rango total ${midiToNote(totalLow)}–${midiToNote(totalHigh)} · zona cómoda ${midiToNote(comfortLow)}–${midiToNote(comfortHigh)}. Guardado en tu perfil.`
+        `Listo: rango total ${midiToNote(totalLow)}–${midiToNote(totalHigh)} · zona cómoda ${midiToNote(comfortLow)}–${midiToNote(comfortHigh)}. Guardado en tu rango.`
       )
       onApplyRange(totalLow, totalHigh)
     },
@@ -161,7 +216,6 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
           : `Subiendo · Escucha la frase en ${midiToNote(root)}...`
       )
 
-      // 1) Tocar la frase guía completa primero
       const stepSec = 0.27
       let offset = 0.08
       const baseTime = ctx.currentTime
@@ -184,12 +238,9 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
           setActiveMidi(null)
           setTrackedPhase('sing')
           setStatusMsg(
-            dir === 'down'
-              ? `¡Canta en ${midiToNote(root)}! El programa avanza apenas escucha cada nota.`
-              : `¡Canta en ${midiToNote(root)}! El programa avanza apenas escucha cada nota.`
+            `¡Canta en ${midiToNote(root)}! El círculo celeste sigue tu voz y avanza nota por nota.`
           )
 
-          // 2) Escuchar nota por nota esperando la voz
           let hits = 0
           const noteClarities: number[] = []
 
@@ -215,11 +266,8 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
               stepsRef.current = [...stepsRef.current, step]
               setSteps(stepsRef.current)
 
-              if (quality === 'fuera') {
-                failStreakRef.current += 1
-              } else {
-                failStreakRef.current = 0
-              }
+              if (quality === 'fuera') failStreakRef.current += 1
+              else failStreakRef.current = 0
 
               const nextRoot = dir === 'down' ? root - 1 : root + 1
               const hitLimit = dir === 'down' ? nextRoot < 36 : nextRoot + 5 > 84
@@ -252,8 +300,14 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
             const targetMidi = notes[idx]
             setCurrentNoteIdx(idx)
             setActiveMidi(targetMidi)
-            // Pequeña referencia suave para no perder la nota
-            scheduleWarmNote(ctx, ctx.destination, midiToFreq(targetMidi), ctx.currentTime + 0.02, 0.28, 0.06)
+            scheduleWarmNote(
+              ctx,
+              ctx.destination,
+              midiToFreq(targetMidi),
+              ctx.currentTime + 0.02,
+              0.28,
+              0.06
+            )
 
             let resolved = false
             const resolveNote = (wasHit: boolean, clarity: number) => {
@@ -269,7 +323,6 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
               targetMidi,
               holdMs: 0,
               lastTickMs: performance.now(),
-              hit: false,
               clarities: [],
               resolved: false,
               onDone: resolveNote,
@@ -279,9 +332,10 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
               window.setTimeout(() => {
                 if (!resolved) {
                   const st = waitStateRef.current
-                  const avgC = st && st.clarities.length
-                    ? st.clarities.reduce((a, b) => a + b, 0) / st.clarities.length
-                    : 0
+                  const avgC =
+                    st && st.clarities.length
+                      ? st.clarities.reduce((a, b) => a + b, 0) / st.clarities.length
+                      : 0
                   resolveNote(false, avgC)
                 }
               }, NOTE_TIMEOUT_MS)
@@ -311,17 +365,35 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
         stopAll()
       },
       onPitch: (reading) => {
-        if (reading && reading.clarity >= 0.6) {
-          setHeardNote(reading.noteName)
-        }
-        const st = waitStateRef.current
-        if (!st || st.resolved || phaseRef.current !== 'sing') return
-
         const now = performance.now()
+        if (phaseRef.current !== 'sing') {
+          setSungMidi(null)
+          setHeardNote(null)
+          return
+        }
+
+        const fresh = smoothBufRef.current.filter((it) => now - it.atMs <= 220)
+        if (reading && reading.clarity >= 0.65 && reading.roundedMidi >= 36 && reading.roundedMidi <= 84) {
+          fresh.push({ midi: reading.midi, atMs: now })
+        }
+        smoothBufRef.current = fresh
+
+        if (fresh.length > 0) {
+          const sorted = [...fresh].sort((a, b) => a.midi - b.midi)
+          const medMidi = Math.round(sorted[Math.floor(sorted.length / 2)].midi)
+          setSungMidi(medMidi)
+          setHeardNote(midiToNote(medMidi))
+        } else {
+          setSungMidi(null)
+          setHeardNote(null)
+        }
+
+        const st = waitStateRef.current
+        if (!st || st.resolved || !reading || reading.clarity < 0.6) return
+
         const dt = Math.min(180, Math.max(0, now - st.lastTickMs))
         st.lastTickMs = now
 
-        if (!reading || reading.clarity < 0.6) return
         const diffCents = Math.abs((reading.midi - st.targetMidi) * 100)
         if (diffCents <= TUNE_CENTS) {
           st.clarities.push(reading.clarity)
@@ -352,10 +424,10 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
         <div>
           <h3 className="text-xs font-semibold text-white flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-violet-300" />
-            Test guiado de rango real (automático)
+            Test guiado de rango en el piano
           </h3>
           <p className="text-[11px] text-zinc-400 mt-0.5">
-            Parte en el medio, baja hasta tu grave y luego sube hasta tu agudo. Avanza cuando te escucha cantar cada nota.
+            Avanza como ejercicio desde el medio (baja y luego sube) y registra tu rango según el círculo celeste.
           </p>
         </div>
 
@@ -409,7 +481,9 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
             onClick={() => {
               setSteps([])
               setSummary(null)
-              setStatusMsg('Pulsa "Iniciar test guiado": bajará desde el medio y luego subirá solo.')
+              setStatusMsg(
+                'Pulsa "Iniciar test guiado": el piano baja desde el medio y luego sube escuchando cada nota.'
+              )
             }}
             className="px-2.5 py-2 rounded-lg bg-black/40 hover:bg-white/[0.06] border border-white/[0.1] text-[11px] text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
           >
@@ -421,23 +495,140 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
       <div className="rounded-lg bg-black/45 border border-white/[0.08] px-3 py-2.5 space-y-1.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-zinc-200">
-            <Mic className={`w-3.5 h-3.5 ${phase === 'sing' ? 'text-emerald-300 animate-pulse' : 'text-zinc-500'}`} />
+            <Mic
+              className={`w-3.5 h-3.5 ${
+                phase === 'sing' ? 'text-sky-300 animate-pulse' : 'text-zinc-500'
+              }`}
+            />
             <span>{statusMsg}</span>
           </div>
           {running && activeMidi !== null && (
             <span className="px-2 py-0.5 rounded bg-violet-500/20 text-violet-200 font-mono text-[11px]">
-              {direction === 'down' ? '↓' : '↑'} {midiToNote(activeMidi)}
+              {direction === 'down' ? '↓' : '↑'} Guía: {midiToNote(activeMidi)}
             </span>
           )}
         </div>
         {running && phase === 'sing' && (
           <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
             <span>
-              Nota {currentNoteIdx + 1} de {SCALE_OFFSETS.length} en {midiToNote(currentRoot)}
+              Nota {currentNoteIdx + 1}/{SCALE_OFFSETS.length} en {midiToNote(currentRoot)}
             </span>
-            <span>{heardNote ? `Escuchando: ${heardNote}` : 'Escuchando tu voz...'}</span>
+            <span className="text-sky-300">
+              {heardNote ? `Tu voz: ${heardNote}` : 'Escuchando...'}
+            </span>
           </div>
         )}
+      </div>
+
+      {/* Piano igual al de Melismas & Runs con círculo celeste en vivo */}
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-400">
+          <span>Toca una tecla para probar · el círculo celeste marca tu voz al cantar</span>
+          <div className="flex items-center gap-3">
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-sm bg-violet-500 inline-block" /> Escucha
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-sm bg-emerald-400 inline-block" /> Canta / Tónica
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-sky-400 inline-block" /> Tu voz
+            </span>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-black/50 p-2">
+          <svg
+            viewBox={`0 0 ${pianoLayout.totalWidth} ${pianoLayout.WHITE_H}`}
+            className="w-full min-w-[540px] h-auto select-none"
+          >
+            {pianoLayout.whiteKeys.map((k) => {
+              const isActive = activeMidi === k.midi
+              const isRoot = running && currentRoot === k.midi
+              const isSung = sungMidi === k.midi
+              const fill = isActive
+                ? phase === 'sing'
+                  ? '#10B981'
+                  : '#8B5CF6'
+                : isRoot
+                  ? '#A7F3D0'
+                  : '#F4F4F5'
+              return (
+                <g key={k.midi} onClick={() => auditionNote(k.midi)} className="cursor-pointer">
+                  <rect
+                    x={k.x + 1}
+                    y={1}
+                    width={pianoLayout.WHITE_W - 2}
+                    height={pianoLayout.WHITE_H - 2}
+                    rx={4}
+                    fill={fill}
+                    stroke="#18181B"
+                    strokeWidth={1}
+                  />
+                  {isSung && (
+                    <circle
+                      cx={k.x + pianoLayout.WHITE_W / 2}
+                      cy={pianoLayout.WHITE_H - 26}
+                      r={6.5}
+                      fill="#38BDF8"
+                      stroke="#082F49"
+                      strokeWidth={2}
+                    />
+                  )}
+                  {(k.midi % 12 === 0 || isRoot || isActive || isSung) && (
+                    <text
+                      x={k.x + pianoLayout.WHITE_W / 2}
+                      y={pianoLayout.WHITE_H - 8}
+                      textAnchor="middle"
+                      fontSize={8}
+                      fontFamily="monospace"
+                      fill={isActive ? '#FFFFFF' : '#18181B'}
+                    >
+                      {midiToNote(k.midi)}
+                    </text>
+                  )}
+                </g>
+              )
+            })}
+
+            {pianoLayout.blackKeys.map((k) => {
+              const isActive = activeMidi === k.midi
+              const isRoot = running && currentRoot === k.midi
+              const isSung = sungMidi === k.midi
+              const fill = isActive
+                ? phase === 'sing'
+                  ? '#34D399'
+                  : '#A78BFA'
+                : isRoot
+                  ? '#10B981'
+                  : '#18181B'
+              return (
+                <g key={k.midi} onClick={() => auditionNote(k.midi)} className="cursor-pointer">
+                  <rect
+                    x={k.x}
+                    y={1}
+                    width={pianoLayout.BLACK_W}
+                    height={pianoLayout.BLACK_H}
+                    rx={3}
+                    fill={fill}
+                    stroke="#09090B"
+                    strokeWidth={1}
+                  />
+                  {isSung && (
+                    <circle
+                      cx={k.x + pianoLayout.BLACK_W / 2}
+                      cy={pianoLayout.BLACK_H - 14}
+                      r={5}
+                      fill="#38BDF8"
+                      stroke="#082F49"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                </g>
+              )
+            })}
+          </svg>
+        </div>
       </div>
 
       {steps.length > 0 && (
@@ -472,9 +663,15 @@ export function ScaleRangeTest({ onApplyRange }: ScaleRangeTestProps) {
           <div className="flex items-center gap-2 text-emerald-200">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>
-              Total: <strong className="font-mono text-white">{midiToNote(summary.totalLow)}–{midiToNote(summary.totalHigh)}</strong>
+              Total:{' '}
+              <strong className="font-mono text-white">
+                {midiToNote(summary.totalLow)}–{midiToNote(summary.totalHigh)}
+              </strong>
               {' · '}
-              Cómodo: <strong className="font-mono text-emerald-300">{midiToNote(summary.comfortLow)}–{midiToNote(summary.comfortHigh)}</strong>
+              Cómodo:{' '}
+              <strong className="font-mono text-emerald-300">
+                {midiToNote(summary.comfortLow)}–{midiToNote(summary.comfortHigh)}
+              </strong>
             </span>
           </div>
           <span className="text-[10px] text-emerald-200/80">Guardado en tu rango</span>
