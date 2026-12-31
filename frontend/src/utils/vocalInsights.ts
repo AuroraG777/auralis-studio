@@ -1,12 +1,19 @@
 import { midiToNote } from './vocalGymPatterns'
 
+export type BreathSound = 'sss' | 'zzz'
+export type BreathContext = 'frio' | 'calentada' | 'cansada'
+export type ComfortZone = 'auto' | 'low' | 'mid' | 'high'
+
 export interface BreathRecord {
   id: string
   seconds: number
   date: string
+  sound?: BreathSound
+  context?: BreathContext
   stabilityPct?: number
   stabilityLabel?: 'Muy pareja' | 'Aceptable' | 'Irregular'
   dropouts?: number
+  curve?: number[]
 }
 
 export interface RangeHistoryEntry {
@@ -15,6 +22,11 @@ export interface RangeHistoryEntry {
   high: number
   spanSemitones: number
   date: string
+}
+
+export interface RangePreferences {
+  comfortZone: ComfortZone
+  mixBridgeMidi: number | null
 }
 
 export type BreathLevelColor = 'amber' | 'sky' | 'emerald' | 'violet'
@@ -35,11 +47,21 @@ export interface BreathStats {
   consistencyLabel: string | null
 }
 
+export interface SZRatioInfo {
+  sSeconds: number
+  zSeconds: number
+  ratio: number
+  label: string
+  color: BreathLevelColor
+  note: string
+}
+
 export interface BreathStabilityResult {
   stabilityPct: number
   stabilityLabel: 'Muy pareja' | 'Aceptable' | 'Irregular'
   dropouts: number
   sampleCount: number
+  curve: number[]
 }
 
 export interface VoiceTypeRef {
@@ -64,9 +86,17 @@ export interface VocalRangeInterpretation {
   upperBridge: [number, number]
   lowerBridgeLabel: string
   upperBridgeLabel: string
+  usedManualComfort: boolean
 }
 
 export const RANGE_HISTORY_KEY = 'auralis_vocal_gym_range_history_v1'
+export const RANGE_PREFS_KEY = 'auralis_vocal_gym_range_prefs_v1'
+
+export const BREATH_CONTEXT_LABELS: Record<BreathContext, string> = {
+  frio: 'En frío',
+  calentada: 'Post-calentamiento',
+  cansada: 'Cansada',
+}
 
 export const VOICE_TYPE_REFS: VoiceTypeRef[] = [
   {
@@ -125,7 +155,7 @@ export function interpretBreath(seconds: number): BreathInterpretation {
       level: 'Base en desarrollo',
       color: 'amber',
       description: 'Etapa inicial de dosificación. Suele ocurrir cuando el aire sale muy rápido al comienzo.',
-      tip: 'Inhala suave expandiendo costillas (sin subir hombros) y arranca con una "sss" liviana y fina.',
+      tip: 'Inhala suave expandiendo costillas (sin subir hombros) y arranca liviana y pareja.',
     }
   }
   if (seconds < 25) {
@@ -189,6 +219,52 @@ export function computeBreathStats(records: BreathRecord[]): BreathStats {
   }
 }
 
+export function computeSZRatio(records: BreathRecord[]): SZRatioInfo | null {
+  const latestS = records.find((r) => (r.sound || 'sss') === 'sss')
+  const latestZ = records.find((r) => r.sound === 'zzz')
+  if (!latestS || !latestZ || latestZ.seconds <= 0) return null
+
+  const ratio = latestS.seconds / latestZ.seconds
+  if (ratio >= 0.8 && ratio <= 1.25) {
+    return {
+      sSeconds: latestS.seconds,
+      zSeconds: latestZ.seconds,
+      ratio,
+      label: 'Equilibrado',
+      color: 'emerald',
+      note: 'Buen balance orientativo entre flujo de aire ("sss") y cierre vocal ("zzz").',
+    }
+  }
+  if (ratio > 1.25 && ratio <= 1.45) {
+    return {
+      sSeconds: latestS.seconds,
+      zSeconds: latestZ.seconds,
+      ratio,
+      label: 'Levemente airoso',
+      color: 'amber',
+      note: 'Tu "zzz" duró un poco menos que tu "sss". Prueba hacerla más suave, sin apretar.',
+    }
+  }
+  if (ratio > 1.45) {
+    return {
+      sSeconds: latestS.seconds,
+      zSeconds: latestZ.seconds,
+      ratio,
+      label: 'Posible escape / fatiga',
+      color: 'amber',
+      note: 'Relación alta: suele aparecer con aire sobrante o cansancio vocal ese día (solo orientativo, no diagnóstico).',
+    }
+  }
+  return {
+    sSeconds: latestS.seconds,
+    zSeconds: latestZ.seconds,
+    ratio,
+    label: 'Cierre firme',
+    color: 'sky',
+    note: 'Tu "zzz" superó bastante a tu "sss". Vigila que no estés comprimiendo la garganta.',
+  }
+}
+
 function median(values: number[]): number {
   if (!values.length) return 0
   const sorted = [...values].sort((a, b) => a - b)
@@ -196,21 +272,44 @@ function median(values: number[]): number {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
 }
 
-export function evaluateBreathStability(samples: number[]): BreathStabilityResult | null {
+function downsampleCurve(values: number[], targetPoints = 28): number[] {
+  if (!values.length) return []
+  let max = 0
+  for (let i = 0; i < values.length; i++) if (values[i] > max) max = values[i]
+  if (max <= 1e-6) return []
+
+  const points: number[] = []
+  const bucket = values.length / targetPoints
+  for (let p = 0; p < targetPoints; p++) {
+    const start = Math.floor(p * bucket)
+    const end = Math.max(start + 1, Math.min(values.length, Math.floor((p + 1) * bucket)))
+    let sum = 0
+    for (let i = start; i < end; i++) sum += values[i]
+    const norm = Math.round(((sum / (end - start)) / max) * 100)
+    points.push(Math.max(0, Math.min(100, norm)))
+  }
+  return points
+}
+
+export function evaluateBreathStability(
+  samples: number[],
+  noiseFloor = 0
+): BreathStabilityResult | null {
   if (samples.length < 12) return null
-  const trimmed = samples.length >= 20 ? samples.slice(5, samples.length - 4) : samples
+  const adjusted = samples.map((v) => Math.max(0, v - noiseFloor * 0.9))
+  const trimmed = adjusted.length >= 20 ? adjusted.slice(5, adjusted.length - 4) : adjusted
   let peak = 0
   for (let i = 0; i < trimmed.length; i++) {
     if (trimmed[i] > peak) peak = trimmed[i]
   }
-  if (peak < 0.006) return null
+  if (peak < 0.005) return null
 
-  const activeFloor = Math.max(0.003, peak * 0.22)
+  const activeFloor = Math.max(0.0025, peak * 0.22)
   const activeVals = trimmed.filter((v) => v >= activeFloor)
   if (activeVals.length < 6) return null
 
   const activeMed = median(activeVals)
-  const dropFloor = Math.max(0.0025, activeMed * 0.28)
+  const dropFloor = Math.max(0.002, activeMed * 0.28)
   let dropouts = 0
   let lowRun = 0
   for (let i = 0; i < trimmed.length; i++) {
@@ -237,6 +336,7 @@ export function evaluateBreathStability(samples: number[]): BreathStabilityResul
     stabilityLabel,
     dropouts,
     sampleCount: trimmed.length,
+    curve: downsampleCurve(trimmed, 28),
   }
 }
 
@@ -251,10 +351,16 @@ export function formatSpanLabel(spanSemitones: number): string {
   return `${parts.join(' y ')} (${safe} st)`
 }
 
-export function interpretVocalRange(lowMidi: number, highMidi: number): VocalRangeInterpretation {
+export function interpretVocalRange(
+  lowMidi: number,
+  highMidi: number,
+  prefs?: Partial<RangePreferences>
+): VocalRangeInterpretation {
   const safeLow = Math.max(36, Math.min(83, Math.round(lowMidi)))
   const safeHigh = Math.max(safeLow + 1, Math.min(84, Math.round(highMidi)))
   const spanSemitones = safeHigh - safeLow
+  const comfortZone: ComfortZone = prefs?.comfortZone ?? 'auto'
+  const mixBridgeMidi = typeof prefs?.mixBridgeMidi === 'number' ? prefs.mixBridgeMidi : null
 
   let trimLow = 0
   let trimHigh = 0
@@ -271,24 +377,35 @@ export function interpretVocalRange(lowMidi: number, highMidi: number): VocalRan
   const comfortLow = safeLow + trimLow
   const comfortHigh = Math.max(comfortLow + 1, safeHigh - trimHigh)
 
-  const userMid = (safeLow + safeHigh) / 2
+  // Ajustar el centro de tesitura según dónde el usuario se siente más cómodo cantando
+  let centerBias = 0
+  if (comfortZone === 'low') centerBias = -2.2
+  else if (comfortZone === 'mid') centerBias = 1.6
+  else if (comfortZone === 'high') centerBias = 4.0
+
+  const userMid = (safeLow + safeHigh) / 2 + centerBias
   const scored = VOICE_TYPE_REFS.map((ref) => {
     const overlap = Math.max(0, Math.min(safeHigh, ref.high) - Math.max(safeLow, ref.low))
     const covUser = overlap / Math.max(1, spanSemitones)
     const covRef = overlap / Math.max(1, ref.high - ref.low)
     const refMid = (ref.low + ref.high) / 2
-    const penalty = Math.abs(userMid - refMid) * 0.04
-    const score = covUser * 0.45 + covRef * 0.55 - penalty
+    let score = covUser * 0.45 + covRef * 0.55 - Math.abs(userMid - refMid) * 0.045
+
+    if (mixBridgeMidi !== null) {
+      const bridgeCenter = (ref.lowerBridge[0] + ref.lowerBridge[1]) / 2
+      score -= Math.abs(mixBridgeMidi - bridgeCenter) * 0.035
+    }
     return { ref, score }
   }).sort((a, b) => b.score - a.score)
 
   const closestTypes =
-    scored.length > 1 && scored[1].score >= scored[0].score - 0.14
+    scored.length > 1 && scored[1].score >= scored[0].score - 0.18
       ? [scored[0], scored[1]]
       : [scored[0]]
 
   const primary = closestTypes[0].ref
-  const lowerBridge = primary.lowerBridge
+  const lowerBridge: [number, number] =
+    mixBridgeMidi !== null ? [mixBridgeMidi - 1, mixBridgeMidi + 1] : primary.lowerBridge
   const upperBridge = primary.upperBridge
 
   return {
@@ -304,6 +421,7 @@ export function interpretVocalRange(lowMidi: number, highMidi: number): VocalRan
     upperBridge,
     lowerBridgeLabel: `${midiToNote(lowerBridge[0])}–${midiToNote(lowerBridge[1])}`,
     upperBridgeLabel: `${midiToNote(upperBridge[0])}–${midiToNote(upperBridge[1])}`,
+    usedManualComfort: comfortZone !== 'auto' || mixBridgeMidi !== null,
   }
 }
 
@@ -328,6 +446,25 @@ export function loadRangeHistory(): RangeHistoryEntry[] {
   }
 }
 
+export function loadRangePreferences(): RangePreferences {
+  try {
+    const raw = localStorage.getItem(RANGE_PREFS_KEY)
+    if (!raw) return { comfortZone: 'auto', mixBridgeMidi: null }
+    const parsed = JSON.parse(raw) as Partial<RangePreferences>
+    const cz: ComfortZone =
+      parsed.comfortZone === 'low' || parsed.comfortZone === 'mid' || parsed.comfortZone === 'high'
+        ? parsed.comfortZone
+        : 'auto'
+    const mix =
+      typeof parsed.mixBridgeMidi === 'number' && parsed.mixBridgeMidi >= 48 && parsed.mixBridgeMidi <= 76
+        ? parsed.mixBridgeMidi
+        : null
+    return { comfortZone: cz, mixBridgeMidi: mix }
+  } catch {
+    return { comfortZone: 'auto', mixBridgeMidi: null }
+  }
+}
+
 export function appendRangeHistory(
   prev: RangeHistoryEntry[],
   low: number,
@@ -347,6 +484,44 @@ export function appendRangeHistory(
   return [entry, ...prev].slice(0, 12)
 }
 
+export async function calibrateAmbientNoise(durationMs = 1500): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const samples: number[] = []
+    let finished = false
+    let cleanupFn: (() => void) | null = null
+
+    const finish = () => {
+      if (finished) return
+      finished = true
+      if (cleanupFn) cleanupFn()
+      if (!samples.length) {
+        resolve(0)
+        return
+      }
+      resolve(median(samples))
+    }
+
+    void startBreathRmsMonitor({
+      onLevel: (rms) => {
+        if (!finished) samples.push(rms)
+      },
+      onError: (msg) => {
+        if (!finished) {
+          finished = true
+          reject(new Error(msg))
+        }
+      },
+    }).then((cleanup) => {
+      if (finished) {
+        cleanup()
+        return
+      }
+      cleanupFn = cleanup
+      window.setTimeout(finish, durationMs)
+    })
+  })
+}
+
 export async function startBreathRmsMonitor(options: {
   onLevel: (rms: number) => void
   onError?: (message: string) => void
@@ -358,7 +533,6 @@ export async function startBreathRmsMonitor(options: {
 
   let stream: MediaStream
   try {
-    // Desactiva noiseSuppression para que el navegador no recorte la fricción de la "sss"
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,

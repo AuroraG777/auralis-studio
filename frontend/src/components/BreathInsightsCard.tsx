@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Activity, Play, Square, Trash2, TrendingUp, Wind } from 'lucide-react'
+import { Activity, Play, Scale, Square, Trash2, TrendingUp, Wind } from 'lucide-react'
 import {
+  BREATH_CONTEXT_LABELS,
   computeBreathStats,
+  computeSZRatio,
   interpretBreath,
   type BreathLevelColor,
   type BreathRecord,
@@ -68,8 +70,24 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
   const latest = records[0] || null
   const stats = useMemo(() => computeBreathStats(records), [records])
   const interp = useMemo(() => (latest ? interpretBreath(latest.seconds) : null), [latest])
+  const szInfo = useMemo(() => computeSZRatio(records), [records])
   const chartRecords = useMemo(() => [...records].reverse(), [records])
   const currentPacer = PACER_PHASES[phaseIdx]
+
+  const sparklinePath = useMemo(() => {
+    const pts = latest?.curve
+    if (!pts || pts.length < 2) return null
+    const w = 260
+    const h = 42
+    const step = w / (pts.length - 1)
+    return pts
+      .map((val, i) => {
+        const x = (i * step).toFixed(1)
+        const y = (h - 4 - (val / 100) * (h - 8)).toFixed(1)
+        return `${i === 0 ? 'M' : 'L'}${x},${y}`
+      })
+      .join(' ')
+  }, [latest])
 
   const maxScale = Math.max(20, Math.ceil((stats.best || 20) / 5) * 5)
   const chartW = 360
@@ -138,11 +156,39 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
         )}
       </div>
 
-      {/* Interpretación del último intento */}
+      {/* Relación S / Z */}
+      {szInfo && (
+        <div className="rounded-xl bg-black/40 border border-white/[0.08] p-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2 text-xs">
+              <Scale className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+              <span className="font-medium text-white">Relación S / Z:</span>
+              <span className="font-mono font-semibold text-white">{szInfo.ratio.toFixed(2)}</span>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${LEVEL_BADGE_CLASSES[szInfo.color]}`}>
+                {szInfo.label}
+              </span>
+            </div>
+            <p className="text-[10px] text-zinc-400">{szInfo.note}</p>
+          </div>
+          <div className="text-[10px] font-mono text-zinc-400 shrink-0">
+            S {szInfo.sSeconds.toFixed(1)}s / Z {szInfo.zSeconds.toFixed(1)}s
+          </div>
+        </div>
+      )}
+
+      {/* Interpretación del último intento + sparkline */}
       {latest && interp && (
         <div className="glass-card rounded-xl p-3.5 space-y-2.5 border border-white/[0.08]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-mono text-zinc-200">
+                {(latest.sound || 'sss').toUpperCase()}
+              </span>
+              {latest.context && (
+                <span className="px-2 py-0.5 rounded-md bg-white/[0.05] text-[10px] text-zinc-300">
+                  {BREATH_CONTEXT_LABELS[latest.context]}
+                </span>
+              )}
               <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-medium border ${LEVEL_BADGE_CLASSES[interp.color]}`}>
                 {interp.level}
               </span>
@@ -161,6 +207,26 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
               </span>
             )}
           </div>
+
+          {sparklinePath && (
+            <div className="rounded-lg bg-black/45 border border-white/[0.06] px-2.5 py-1.5 space-y-1">
+              <div className="flex justify-between text-[10px] text-zinc-500">
+                <span>Forma del último soplo ({(latest.sound || 'sss').toUpperCase()})</span>
+                <span>inicio → final</span>
+              </div>
+              <svg viewBox="0 0 260 42" className="w-full h-10 select-none">
+                <line x1={0} y1={38} x2={260} y2={38} stroke="#27272A" strokeWidth={1} />
+                <path
+                  d={sparklinePath}
+                  fill="none"
+                  stroke={latest.stabilityLabel === 'Muy pareja' ? '#34D399' : '#38BDF8'}
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          )}
 
           <p className="text-[11px] text-zinc-200 leading-relaxed">{interp.description}</p>
           <p className="text-[11px] text-zinc-400 leading-relaxed">
@@ -191,14 +257,7 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
               <text x={padL - 4} y={padT + plotH} textAnchor="end" fontSize={8} fill="#71717A" fontFamily="monospace">
                 0
               </text>
-              <line
-                x1={padL}
-                y1={padT + plotH}
-                x2={chartW - padR}
-                y2={padT + plotH}
-                stroke="#27272A"
-                strokeWidth={1}
-              />
+              <line x1={padL} y1={padT + plotH} x2={chartW - padR} y2={padT + plotH} stroke="#27272A" strokeWidth={1} />
               <line
                 x1={padL}
                 y1={avgY}
@@ -217,11 +276,11 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
                 const y = padT + plotH - h
                 const isBest = rec.seconds === stats.best
                 const isLatest = i === chartRecords.length - 1
-                const fill = isBest ? '#34D399' : isLatest ? '#8B5CF6' : '#3F3F46'
+                const fill = isBest ? '#34D399' : isLatest ? '#8B5CF6' : rec.sound === 'zzz' ? '#38BDF8' : '#3F3F46'
                 return (
                   <g key={rec.id}>
                     <title>
-                      {`${rec.date}: ${rec.seconds.toFixed(2)} s${
+                      {`${rec.date} (${(rec.sound || 'sss').toUpperCase()}): ${rec.seconds.toFixed(2)} s${
                         rec.stabilityLabel ? ` · ${rec.stabilityLabel} (${rec.stabilityPct}%)` : ''
                       }`}
                     </title>
@@ -240,11 +299,11 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
                       x={x + barW / 2}
                       y={chartH - 7}
                       textAnchor="middle"
-                      fontSize={7.5}
+                      fontSize={7}
                       fill="#71717A"
                       fontFamily="monospace"
                     >
-                      #{i + 1}
+                      {(rec.sound || 'sss')[0].toUpperCase()}
                     </text>
                   </g>
                 )
@@ -273,8 +332,16 @@ export function BreathInsightsCard({ records, onClear }: BreathInsightsCardProps
                 key={rec.id}
                 className="flex items-center justify-between gap-2 text-xs px-3 py-1.5 rounded-lg bg-black/35 border border-white/[0.06]"
               >
-                <span className="text-zinc-400">{rec.date}</span>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-zinc-300">
+                    {(rec.sound || 'sss').toUpperCase()}
+                  </span>
+                  <span className="text-zinc-400 truncate">
+                    {rec.date}
+                    {rec.context ? ` · ${BREATH_CONTEXT_LABELS[rec.context]}` : ''}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
                   {rec.stabilityLabel && (
                     <span className="text-[10px] font-mono text-zinc-400">
                       {rec.stabilityLabel}

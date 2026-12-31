@@ -47,12 +47,18 @@ import { BreathInsightsCard } from './BreathInsightsCard'
 import { RangeInsightsCard } from './RangeInsightsCard'
 import {
   RANGE_HISTORY_KEY,
+  RANGE_PREFS_KEY,
   appendRangeHistory,
+  calibrateAmbientNoise,
   evaluateBreathStability,
   loadRangeHistory,
+  loadRangePreferences,
   startBreathRmsMonitor,
+  type BreathContext,
   type BreathRecord,
+  type BreathSound,
   type RangeHistoryEntry,
+  type RangePreferences,
 } from '../utils/vocalInsights'
 import { MelismaExtractorPanel } from './MelismaExtractorPanel'
 import { getRiffFolder, getRiffSignature, getSourceLabel, type SavedCustomRiff } from '../utils/melismaExtractor'
@@ -196,7 +202,12 @@ export function VocalGym() {
   const [measureBreathMic, setMeasureBreathMic] = useState(false)
   const [breathLiveRms, setBreathLiveRms] = useState(0)
   const [breathMicError, setBreathMicError] = useState<string | null>(null)
+  const [breathSound, setBreathSound] = useState<BreathSound>('sss')
+  const [breathContext, setBreathContext] = useState<BreathContext>('frio')
+  const [calibratingNoise, setCalibratingNoise] = useState(false)
+  const [noiseFloor, setNoiseFloor] = useState(0)
   const [rangeHistory, setRangeHistory] = useState<RangeHistoryEntry[]>(() => loadRangeHistory())
+  const [rangePrefs, setRangePrefs] = useState<RangePreferences>(() => loadRangePreferences())
   const [rangePickTarget, setRangePickTarget] = useState<'low' | 'high' | null>(null)
 
   // Detección de afinación y rango por micrófono
@@ -1123,6 +1134,29 @@ export function VocalGym() {
     setBreathLiveRms(0)
   }, [])
 
+  const handleUpdateRangePrefs = (next: RangePreferences) => {
+    setRangePrefs(next)
+    try {
+      localStorage.setItem(RANGE_PREFS_KEY, JSON.stringify(next))
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleCalibrateNoise = async () => {
+    if (calibratingNoise || breathRunning) return
+    setBreathMicError(null)
+    setCalibratingNoise(true)
+    try {
+      const floor = await calibrateAmbientNoise(1500)
+      setNoiseFloor(floor)
+    } catch (err) {
+      setBreathMicError(err instanceof Error ? err.message : 'No se pudo calibrar el ruido.')
+    } finally {
+      setCalibratingNoise(false)
+    }
+  }
+
   const clearRangeHistory = () => {
     setRangeHistory([])
     try {
@@ -1174,7 +1208,7 @@ export function VocalGym() {
         breathRafRef.current = null
       }
       const hadMic = measureBreathMic && breathRmsSamplesRef.current.length > 0
-      const stability = hadMic ? evaluateBreathStability(breathRmsSamplesRef.current) : null
+      const stability = hadMic ? evaluateBreathStability(breathRmsSamplesRef.current, noiseFloor) : null
       stopBreathMic()
 
       const finalSec = Number(((performance.now() - breathStartRef.current) / 1000).toFixed(2))
@@ -1185,11 +1219,14 @@ export function VocalGym() {
           id: `${Date.now()}`,
           seconds: finalSec,
           date: new Date().toLocaleDateString('es-CL', { day: '2-digit', month: 'short' }),
+          sound: breathSound,
+          context: breathContext,
           ...(stability
             ? {
                 stabilityPct: stability.stabilityPct,
                 stabilityLabel: stability.stabilityLabel,
                 dropouts: stability.dropouts,
+                curve: stability.curve,
               }
             : {}),
         }
@@ -2147,6 +2184,49 @@ export function VocalGym() {
               </p>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-black/40 border border-white/[0.08]">
+                {(['sss', 'zzz'] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    disabled={breathRunning}
+                    onClick={() => setBreathSound(s)}
+                    className={`px-2.5 py-1 rounded-lg font-mono transition cursor-pointer disabled:opacity-50 ${
+                      breathSound === s
+                        ? 'bg-violet-500/25 text-white border border-violet-400/40'
+                        : 'text-zinc-400 hover:text-white border border-transparent'
+                    }`}
+                  >
+                    &quot;{s}&quot;
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { id: 'frio', label: 'En frío' },
+                    { id: 'calentada', label: 'Post' },
+                    { id: 'cansada', label: 'Cansada' },
+                  ] as const
+                ).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    disabled={breathRunning}
+                    onClick={() => setBreathContext(c.id)}
+                    className={`px-2 py-1 rounded-lg border transition cursor-pointer disabled:opacity-50 ${
+                      breathContext === c.id
+                        ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-100'
+                        : 'bg-black/35 border-white/[0.07] text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="flex flex-col items-center py-4 space-y-4">
               <div className="text-5xl font-mono font-semibold text-white tabular-nums">
                 {breathElapsed.toFixed(2)}<span className="text-xl text-zinc-400 ml-1">s</span>
@@ -2163,7 +2243,7 @@ export function VocalGym() {
                   }`}
                 >
                   {breathRunning ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                  <span>{breathRunning ? 'Detener y guardar' : 'Iniciar "sss"'}</span>
+                  <span>{breathRunning ? 'Detener y guardar' : `Iniciar "${breathSound}"`}</span>
                 </button>
                 <button
                   type="button"
@@ -2179,6 +2259,21 @@ export function VocalGym() {
                   {measureBreathMic ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
                   <span>{measureBreathMic ? 'Estabilidad ON' : 'Medir estabilidad'}</span>
                 </button>
+                {measureBreathMic && (
+                  <button
+                    type="button"
+                    disabled={breathRunning || calibratingNoise}
+                    onClick={() => void handleCalibrateNoise()}
+                    title="Guarda 1,5 s de silencio para descontar ruido ambiente (ventilador)"
+                    className="px-2.5 py-2.5 rounded-xl text-[11px] bg-black/40 hover:bg-white/[0.07] border border-white/[0.1] text-zinc-300 transition cursor-pointer disabled:opacity-50"
+                  >
+                    {calibratingNoise
+                      ? 'Midiendo silencio...'
+                      : noiseFloor > 0
+                        ? 'Ruido calibrado ✓'
+                        : 'Calibrar ruido'}
+                  </button>
+                )}
               </div>
 
               {breathRunning && measureBreathMic && (
@@ -2495,6 +2590,8 @@ export function VocalGym() {
               lowMidi={lowMidi}
               highMidi={highMidi}
               history={rangeHistory}
+              preferences={rangePrefs}
+              onChangePreferences={handleUpdateRangePrefs}
               onClearHistory={clearRangeHistory}
             />
           </div>

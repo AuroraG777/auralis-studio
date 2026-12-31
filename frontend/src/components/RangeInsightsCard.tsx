@@ -4,19 +4,31 @@ import { midiToNote } from '../utils/vocalGymPatterns'
 import {
   VOICE_TYPE_REFS,
   interpretVocalRange,
+  type ComfortZone,
   type RangeHistoryEntry,
+  type RangePreferences,
 } from '../utils/vocalInsights'
 
 interface RangeInsightsCardProps {
   lowMidi: number
   highMidi: number
   history: RangeHistoryEntry[]
+  preferences: RangePreferences
+  onChangePreferences: (next: RangePreferences) => void
   onClearHistory: () => void
 }
 
 const MIN_MIDI = 36 // C2
 const MAX_MIDI = 84 // C6
 const TOTAL_ST = MAX_MIDI - MIN_MIDI
+const BRIDGE_OPTIONS = Array.from({ length: 21 }, (_, i) => 52 + i) // E3–C5
+
+const COMFORT_OPTIONS: { id: ComfortZone; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'low', label: 'Grave' },
+  { id: 'mid', label: 'Media' },
+  { id: 'high', label: 'Aguda' },
+]
 
 function toX(midi: number, left: number, width: number): number {
   const clamped = Math.max(MIN_MIDI, Math.min(MAX_MIDI, midi))
@@ -27,9 +39,14 @@ export function RangeInsightsCard({
   lowMidi,
   highMidi,
   history,
+  preferences,
+  onChangePreferences,
   onClearHistory,
 }: RangeInsightsCardProps) {
-  const info = useMemo(() => interpretVocalRange(lowMidi, highMidi), [lowMidi, highMidi])
+  const info = useMemo(
+    () => interpretVocalRange(lowMidi, highMidi, preferences),
+    [lowMidi, highMidi, preferences]
+  )
   const matchIds = useMemo(() => new Set(info.closestTypes.map((c) => c.ref.id)), [info])
 
   const svgW = 420
@@ -51,9 +68,52 @@ export function RangeInsightsCard({
           </span>
         </div>
 
+        {/* Ajustes manuales para evitar etiquetas equivocadas por los graves */}
+        <div className="rounded-lg bg-black/40 border border-white/[0.07] p-2.5 flex flex-wrap items-center justify-between gap-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-zinc-400">Zona más cómoda:</span>
+            {COMFORT_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onChangePreferences({ ...preferences, comfortZone: opt.id })}
+                className={`px-2 py-0.5 rounded-md border transition cursor-pointer ${
+                  preferences.comfortZone === opt.id
+                    ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-100'
+                    : 'bg-black/40 border-white/[0.08] text-zinc-400 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="text-zinc-400">Cambio a mixta:</span>
+            <select
+              value={preferences.mixBridgeMidi ?? ''}
+              onChange={(e) => {
+                const raw = e.target.value
+                onChangePreferences({
+                  ...preferences,
+                  mixBridgeMidi: raw ? Number(raw) : null,
+                })
+              }}
+              className="rounded-md bg-zinc-950 border border-white/[0.12] px-2 py-0.5 text-[11px] font-mono text-white outline-none focus:border-violet-400"
+            >
+              <option value="">Auto</option>
+              {BRIDGE_OPTIONS.map((m) => (
+                <option key={m} value={m}>
+                  {midiToNote(m)}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
           <div className="rounded-lg bg-black/40 border border-white/[0.07] p-2.5 space-y-0.5">
-            <div className="text-[10px] uppercase tracking-wider text-zinc-400">Referencia aprox.</div>
+            <div className="text-[10px] uppercase tracking-wider text-zinc-400">Rango compatible</div>
             <div className="font-medium text-white">
               {info.closestTypes.map((c) => c.ref.label).join(' / ')}
             </div>
@@ -65,7 +125,9 @@ export function RangeInsightsCard({
             </div>
           </div>
           <div className="rounded-lg bg-black/40 border border-white/[0.07] p-2.5 space-y-0.5">
-            <div className="text-[10px] uppercase tracking-wider text-zinc-400">Puentes aprox.</div>
+            <div className="text-[10px] uppercase tracking-wider text-zinc-400">
+              {preferences.mixBridgeMidi !== null ? 'Tu puente / agudo' : 'Puentes aprox.'}
+            </div>
             <div className="font-mono font-medium text-amber-200 text-[11px]">
               {info.lowerBridgeLabel} · {info.upperBridgeLabel}
             </div>
@@ -87,18 +149,10 @@ export function RangeInsightsCard({
               )
             })}
 
-            {/* Fila principal: Tu rango vs tesitura cómoda vs puentes */}
             <text x={padL - 8} y={24} textAnchor="end" fontSize={8.5} fill="#E4E4E7" fontWeight={600}>
               Tu rango
             </text>
-            <rect
-              x={padL}
-              y={16}
-              width={plotW}
-              height={11}
-              rx={5}
-              fill="#18181B"
-            />
+            <rect x={padL} y={16} width={plotW} height={11} rx={5} fill="#18181B" />
             <rect
               x={toX(info.lowMidi, padL, plotW)}
               y={16}
@@ -117,7 +171,6 @@ export function RangeInsightsCard({
               fill="#34D399"
               opacity={0.9}
             />
-            {/* Marcadores de passaggio aproximado */}
             <rect
               x={toX(info.lowerBridge[0], padL, plotW)}
               y={14}
@@ -141,7 +194,6 @@ export function RangeInsightsCard({
               strokeDasharray="2 2"
             />
 
-            {/* Referencias típicas */}
             {VOICE_TYPE_REFS.map((vt, idx) => {
               const y = 39 + idx * 14.5
               const isMatch = matchIds.has(vt.id)
@@ -182,13 +234,13 @@ export function RangeInsightsCard({
               <span className="w-2.5 h-2 rounded-sm border border-dashed border-amber-400 inline-block" /> Passaggio aprox.
             </span>
             <span className="flex items-center gap-1">
-              <span className="w-2.5 h-2 rounded-sm bg-sky-400/70 inline-block" /> Referencia cercana
+              <span className="w-2.5 h-2 rounded-sm bg-sky-400/70 inline-block" /> Compatible
             </span>
           </div>
         </div>
 
         <p className="text-[10px] text-zinc-400 leading-relaxed">
-          Guía orientativa por extensión: la clasificación real (tesitura) depende más del timbre, el peso vocal y la zona donde puedes cantar cómoda durante varios minutos seguidos que de las notas límite. Los puentes señalan regiones donde suele ayudar pasar a voz mixta en lugar de empujar.
+          Una voz mezzo también suele alcanzar graves tipo contralto: el tipo vocal real se define más por tu color de timbre y la zona donde cantas cómoda varios minutos seguidos que por las notas extremas.
         </p>
       </div>
 
